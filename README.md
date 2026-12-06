@@ -3487,7 +3487,7 @@ Import both: `use Stats::LikeR qw(filter col);`.
 
 | Position | Name | Description |
 | --- | --- | --- |
-| 1 | `$df` | The data frame: an **array of hashes** (AoH, the default `read_table` output), a **hash of arrays** (HoA), or a **hash of hashes** (HoH, e.g. `read_table` with `'output_type' => 'hoh'`). |
+| 1 | `$df` | The data frame: an **array of arrays** (AoA, whose columns are positions; see below), an **array of hashes** (AoH, the default `read_table` output), a **hash of arrays** (HoA), or a **hash of hashes** (HoH, e.g. `read_table` with `'output_type' => 'hoh'`). |
 | 2 | predicate | A `col()` comparison object **or** a `CODE` reference. A coderef receives the row as `$_` / `$_[0]` and the row identifier as `$_[1]` (see below). |
 | 3 + | `'output_type' => 'aoh'\|'hoa'` | *Optional.* The shape of the returned frame. Omit it to keep the input's own shape. `'out'` is an accepted alias (the dotted `'output.type'` is refused as an unknown argument), and a bare `filter($df, $pred, 'aoh')` also works. |
 
@@ -3529,7 +3529,7 @@ A `col()` expression is also the quick way to say it: `filter` compiles the whol
 For logic the operators can't express, pass a `sub`. It is called once per row and is given:
 
 - the **row** as a hash reference, available both as `$_` and as the first argument `$_[0]`, and
-- the **row identifier** as the second argument, `$_[1]` — the **outer key (the row name)** for a HoH, or the **0-based row index** for an AoH or HoA.
+- the **row identifier** as the second argument, `$_[1]` — the **outer key (the row name)** for a HoH, or the **0-based row index** for an AoA, AoH or HoA.
 
 Return a true value to keep the row.
 
@@ -3553,10 +3553,37 @@ In a HoH the row name is the **outer key**, not a field inside each row hash —
     # combine the row name with an ordinary column test
     filter($score, sub { $_[1] =~ /^1/ && $_->{anomaly_rank} < 100 });
 
-For an AoH or HoA, `$_[1]` is the 0-based row index:
+For an AoA, AoH or HoA, `$_[1]` is the 0-based row index:
 
     filter($aoh, sub { $_[1] % 2 == 0 });   # keep even-indexed rows
     filter($hoa, sub { $_[1] < 10 });        # keep the first ten rows
+
+### An array of arrays
+
+An AoA's columns are **positions**, as `agg`, `csort` and `colnames` name
+them: `col(0)` (or `col('0')`) is the first column, and every row is data,
+with no header row. An array is an AoA when its first defined element is an
+array reference, as `dftype` decides.
+
+    my $aoa = [ [ 1, 'a' ], [ -1, 'b' ], [ 2, 'c' ] ];
+    filter($aoa, col(0) > 0);              # [ [1, 'a'], [2, 'c'] ]
+    filter($aoa, sub { $_->[1] ne 'b' });  # the same rows
+
+- A code reference gets the row as an **array reference**, `$_->[1]`, not a
+  hash.
+- Only the plain decimal form names a position: `col('01')`, `col(-1)` and
+  `col('x')` die with `column '...' not found in data`, as does a position
+  past the end of the widest row.
+- Kept as an AoA, the rows are the input's own, shared as an AoH's are.
+- With `'output_type' => 'aoh'` or `'hoa'` the columns are keyed `'0'`,
+  `'1'`, ..., as `csort` keys them, and the cells are copies. An AoH row has
+  a key for each cell its row has; a HoA has a column for every position any
+  row has, the input's rows that were dropped included, and pads a short row
+  with `undef`.
+
+A `read_table` AoA (`'output_type' => 'aoa'`) starts with a header row of
+column names. `filter` reads that row as data, so filter a table you mean to
+address by name as an AoH or HoA.
 
 ### Choosing the output shape
 
@@ -8351,8 +8378,10 @@ figure needs to change.
 
 ## transpose
 
-Transposes a two-dimensional data structure, swapping rows and columns. Accepts either an array of arrays or a hash of hashes.
-Returns a new reference of the same type; the input is never modified. Every
+Transposes a two-dimensional data structure, swapping rows and columns. Accepts all four data frame shapes.
+An array of arrays comes back as an array of arrays and a hash of hashes as a
+hash of hashes; an array of hashes and a hash of arrays come back as a hash of
+hashes (see below). The input is never modified. Every
 cell of the result is a copy, so writing to the result leaves the input alone;
 a cell that holds a reference is copied as a reference, as assignment copies
 it, so the thing it points at is shared.
@@ -8397,6 +8426,30 @@ Inner keys do not need to be uniform across rows. If a given column key appears 
 An empty outer hash or an outer hash whose inner hashes are all empty both return `{}`.
 
 Dies if any inner element is not a hash reference
+
+### Array of hash and hash of array input
+
+An AoH and a HoA have named columns and positional rows, so their transpose
+has named rows and positional columns. Only a hash of hashes holds both, so
+that is what comes back: `output{col}{i} = input[i]{col}` for an AoH, and
+`output{col}{i} = input{col}[i]` for a HoA, with the row positions as the
+inner keys `'0'`, `'1'`, ..., as pandas' `DataFrame.T` makes a frame's row
+numbers its columns.
+
+    transpose([ { x => 1, y => 2 }, { x => 3, y => 4 } ]);   # AoH
+    transpose({ x => [1, 3], y => [2, 4] });                 # HoA
+    # both give
+    # { x => { 0 => 1, 1 => 3 },
+    #   y => { 0 => 2, 1 => 4 } }
+
+Nothing is padded, as with a hash of hashes: a key an AoH row lacks is absent
+from that column's hash, and a short HoA column has fewer keys. A hole inside
+a HoA column is `undef`, and an empty column is an empty hash. Transposing
+the result again gives a hash of hashes whose row names are the positions,
+not the original shape.
+
+Dies if an AoH row is not a hash reference, or a HoA column is not an array
+reference; a hash's first value decides whether it is a HoA or a HoH.
 
 ## uniq
 

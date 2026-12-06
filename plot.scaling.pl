@@ -94,10 +94,17 @@
 #     $VERSION, and the legend carries it.  scale.py and scale.R do not measure
 #     this figure.  List::Compare is the one non-core module --measure uses;
 #     without it the figure has only Stats::LikeR's line.
+#   * filter and transpose are timed on all four frame shapes -- AoA, AoH,
+#     HoA and HoH -- each a line of its own in the one panel, so the panel
+#     shows what the shape costs.  The main Stats::LikeR line is the shape
+#     pandas and numpy hold (HoA for filter, AoA for transpose); the other
+#     three say "Stats::LikeR (AoH)" and so on in the language column.
 #   * Every row records the version of what produced it -- Stats::LikeR's,
 #     List::Util's or List::Compare's $VERSION, Python's platform.python_version(), R's
 #     major.minor -- and the legends carry it, so an image says what was
-#     tested without anyone having to remember when it was drawn.
+#     tested without anyone having to remember when it was drawn.  Python is
+#     the exception: its legend names the python3 on PATH when --plot runs,
+#     and --plot says so when that differs from the recorded version.
 #   * The read_table and write_table panels all read the byte-identical files
 #     --data wrote, so no reader is handed a quoting or type-guessing job the
 #     others were spared.
@@ -106,8 +113,8 @@
 #     about per-element cost; a panel where the lines converge or cross is
 #     telling you about fixed overhead, which is the more interesting finding
 #     and the one a single-size benchmark cannot show.
-require 5.010;
-use strict;
+use 5.044;
+no source::encoding;
 use warnings FATAL => 'all';
 use File::Path ();
 use File::Spec ();
@@ -521,17 +528,33 @@ my %build = (
 		# benchmark.pl does.
 		my $df_id = { %$df, id => [ 1 .. $n ] };
 		my @cols  = qw(x y cat1 cat2 binary);
+		# filter is timed on $df in each of the four shapes.  The AoA has no
+		# header row -- filter, like agg and csort, names an AoA's columns by
+		# position, so x is col(0) -- and the HoH is keyed by row name.  The
+		# HoH shares the AoH's row hashes rather than copying them, which is
+		# safe because neither filter nor transpose writes to its input.
+		my $aoh = [ map { my $i = $_; +{ map { $_ => $df->{$_}[$i] } @cols } }
+		            0 .. $n - 1 ];
 		# The transpose input is the three numeric columns only, because
 		# numpy's counterpart is a numeric matrix and R's is as.matrix(); a
 		# five-column AoA with strings in it would be a wider job than either.
+		# It too comes in all four shapes; the AoA has no header row, because
+		# a matrix has none, and the HoA shares $df's column arrays.
 		my @num = qw(x y binary);
+		my $m_aoh = [ map { my $i = $_; +{ map { $_ => $df->{$_}[$i] } @num } }
+		              0 .. $n - 1 ];
 		return {
 			df    => $df,
 			df_id => $df_id,
-			aoh   => [ map { my $i = $_; { map { $_ => $df->{$_}[$i] } @cols } }
+			aoh   => $aoh,
+			aoa   => [ map { my $i = $_; [ map { $df->{$_}[$i] } @cols ] }
 			           0 .. $n - 1 ],
-			aoa   => [ map { my $i = $_; [ map { $df->{$_}[$i] } @num ] }
+			hoh   => { map { ("r$_" => $aoh->[$_]) } 0 .. $n - 1 },
+			m_aoa => [ map { my $i = $_; [ map { $df->{$_}[$i] } @num ] }
 			           0 .. $n - 1 ],
+			m_aoh => $m_aoh,
+			m_hoa => { map { $_ => $df->{$_} } @num },
+			m_hoh => { map { ("r$_" => $m_aoh->[$_]) } 0 .. $n - 1 },
 			n     => $n,
 		};
 	},
@@ -713,8 +736,23 @@ my @benchmarks = (
 	  code => sub { write_table($_[0]{hoa}, $_[0]{out_xlsx}, 'row_names' => 0) } },
 
 	# --- whole-frame operations --------------------------------------------
+	# filter and transpose are each timed on all four frame shapes, one line
+	# per shape in the same panel.  The plain 'Stats::LikeR' line is the shape
+	# the other languages hold: a HoA for filter, as every other panel in this
+	# figure uses and a DataFrame is, and an AoA for transpose, as a numpy
+	# matrix is.  transpose returns a HoH for an AoH or a HoA (README
+	# "transpose"), which is still the same cells moved.
 	{ figure => 'frame', name => 'filter', call => 'filter($df, col(\'x\') > 0)',
 	  code => sub { filter($_[0]{df}, col('x') > 0) } },
+	{ figure => 'frame', name => 'filter', call => 'filter($aoa, col(0) > 0)',
+	  group  => 'Stats::LikeR (AoA)',
+	  code => sub { filter($_[0]{aoa}, col(0) > 0) } },
+	{ figure => 'frame', name => 'filter', call => 'filter($aoh, col(\'x\') > 0)',
+	  group  => 'Stats::LikeR (AoH)',
+	  code => sub { filter($_[0]{aoh}, col('x') > 0) } },
+	{ figure => 'frame', name => 'filter', call => 'filter($hoh, col(\'x\') > 0)',
+	  group  => 'Stats::LikeR (HoH)',
+	  code => sub { filter($_[0]{hoh}, col('x') > 0) } },
 	# select_cols on a HoA hands back the same array references rather than
 	# copying them, so this panel is flat: it measures picking two keys out of
 	# a hash and nothing else.  scale.py's counterpart is therefore the pandas
@@ -737,7 +775,16 @@ my @benchmarks = (
 	{ figure => 'frame', name => 'drop_duplicates', call => 'drop_duplicates($df)',
 	  code => sub { drop_duplicates($_[0]{df}) } },
 	{ figure => 'frame', name => 'transpose', call => 'transpose($aoa)',
-	  code => sub { transpose($_[0]{aoa}) } },
+	  code => sub { transpose($_[0]{m_aoa}) } },
+	{ figure => 'frame', name => 'transpose', call => 'transpose($aoh)',
+	  group  => 'Stats::LikeR (AoH)',
+	  code => sub { transpose($_[0]{m_aoh}) } },
+	{ figure => 'frame', name => 'transpose', call => 'transpose($hoa)',
+	  group  => 'Stats::LikeR (HoA)',
+	  code => sub { transpose($_[0]{m_hoa}) } },
+	{ figure => 'frame', name => 'transpose', call => 'transpose($hoh)',
+	  group  => 'Stats::LikeR (HoH)',
+	  code => sub { transpose($_[0]{m_hoh}) } },
 	# aoh2hoa turns one hash per row into one array per column.  numpy and
 	# pandas do this all the time (pd.DataFrame(records)); base R has no
 	# row-record frame to convert from, so R is absent from this panel.
@@ -760,7 +807,8 @@ unless (eval { require List::Compare::Functional; 1 }) {
 my %group_version = (
 	'Stats::LikeR'        => $Stats::LikeR::VERSION,
 	'Stats::LikeR (list)' => $Stats::LikeR::VERSION,
-	'List::Util'          => $List::Util::VERSION,
+	(map { ("Stats::LikeR ($_)" => $Stats::LikeR::VERSION) } qw(AoA AoH HoA HoH)),
+	'List::Util'         => $List::Util::VERSION,
 	# Functional ships in the List::Compare distribution and carries its version
 	'List::Compare'       => $List::Compare::Functional::VERSION,
 );
@@ -1227,7 +1275,7 @@ sub measure_all {
 	# -- tracemalloc's peak and gc()'s max-used -- so the RAM panels compare the
 	# three the way the benchmark.* trio already does.  Their eighth is the
 	# version; this file has one more before it, 'language', because it is the
-	# only one of the three that holds two groups' lines.
+	# only one of the three that holds more than one group's lines.
 	write_table(
 		[ [ 'figure', 'function', 'call', 'n', 'run', 'seconds', 'bytes',
 		    'language', 'version' ],
@@ -1357,8 +1405,11 @@ sub fit_slope {
 # is O(n), steeper than that is worse than linear, and a line that bends upward
 # at the right-hand end is an algorithm changing behaviour once the data stops
 # fitting in cache.  A constant vertical gap between two languages is per-call
-# overhead if it closes as n grows, and per-element cost if it does not.  The
-# fitted exponents are printed at the end and written to scaling.slopes.tsv.
+# overhead if it closes as n grows, and per-element cost if it does not.  Each
+# panel says how many times faster or slower, or lighter or heavier,
+# Stats::LikeR is than each other line at the largest size both reached; see
+# ratio_notes().  The fitted exponents are printed at the end and written to
+# scaling.slopes.tsv.
 
 # The three files.  A file that is not there is skipped with a warning rather
 # than being fatal: one language's curves are still worth looking at.  'group'
@@ -1376,6 +1427,11 @@ my @sources = (
 my @groups = (
 	{ group => 'Stats::LikeR',        color => 'blue'        },
 	{ group => 'Stats::LikeR (list)', color => 'deepskyblue' },
+	# the frame shapes filter and transpose are also timed on
+	{ group => 'Stats::LikeR (AoA)',  color => 'navy'           },
+	{ group => 'Stats::LikeR (AoH)',  color => 'darkcyan'       },
+	{ group => 'Stats::LikeR (HoA)',  color => 'cornflowerblue' },
+	{ group => 'Stats::LikeR (HoH)',  color => 'slategray'      },
 	{ group => 'List::Util',          color => 'purple'      },
 	{ group => 'List::Compare',       color => 'darkorange'  },
 	{ group => 'Python',       color => 'green'  },
@@ -1403,14 +1459,77 @@ my @quantities = (
 	  measures => 'seconds per call',
 	  ylabel   => 'seconds per call',
 	  tick     => \&time_label,
+	  better   => 'faster',                # the ratio note when LikeR is lower
+	  worse    => 'slower',                # ... and when it is higher
 	  floor    => 0 },
 	{ key      => 'bytes',
 	  suffix   => '.ram',                  # scaling.vector.ram.svg
 	  measures => 'resident memory per call',
 	  ylabel   => 'bytes per call',
 	  tick     => \&byte_label,
+	  better   => 'less RAM',
+	  worse    => 'more RAM',
 	  floor    => $page_bytes },
 );
+
+# How many times faster or slower (or lighter or heavier) Stats::LikeR is than
+# each other line in one panel, as [ color, text ] pairs in @groups order.
+#
+# The comparison is at the largest size both lines measured, not averaged
+# over the ladder: the small-n end is per-call overhead, and the large end is
+# what a user with real data meets, which is the same reason the "tail" slope
+# is the one to quote.  The size is in the note, since R or Python may have hit
+# SCALE_CAP below the top of the ladder and then the size differs by line.
+#
+# A mean at the floor is a resolution limit, not a reading, so a ratio with a
+# floored side is a bound and says so with ">"; both at the floor says nothing
+# about which is smaller, and is reported as that.  Stats::LikeR's own
+# flat-list form is not another package, and is left out.
+sub ratio_notes {
+	my ($mean, $q) = @_;
+	my $mine = $mean->{'Stats::LikeR'} or return [];
+	my @notes;
+	foreach my $g (@groups) {
+		my $group = $g->{group};
+		next if $group =~ /^Stats::LikeR/;
+		my $theirs = $mean->{$group} or next;
+		my ($n) = sort { $b <=> $a } grep { exists $mine->{$_} } keys %$theirs;
+		next unless defined $n;
+		my ($ours, $other) = ($mine->{$n}, $theirs->{$n});
+		next unless $ours > 0 && $other > 0;
+		# From $n itself, not count_label(log10($n)): log10(1e6) is
+		# 5.999999999999999, which count_label prints as "1000k".
+		my $at = $n >= 1e6 ? sprintf('%gM', $n / 1e6)
+		       : $n >= 1e3 ? sprintf('%gk', $n / 1e3)
+		       :             sprintf('%g',  $n);
+		my ($ours_floor, $other_floor) =
+			map { $q->{floor} > 0 && $_ <= $q->{floor} } $ours, $other;
+		my $text;
+		if ($ours_floor && $other_floor) {
+			$text = "Stats::LikeR and $group both under a page at $at";
+		} else {
+			my $r     = $other / $ours;	# > 1: Stats::LikeR is the lower line
+			my $times = $r >= 1 ? $r : 1 / $r;
+			my $word  = $r >= 1 ? $q->{better} : $q->{worse};
+			# Within 10% either way is inside the run-to-run spread these
+			# ribbons show, so it is not called a win.
+			if ($times < 1.1) {
+				$text = "about the same as $group at $at";
+			} else {
+				my $bound = ($ours_floor || $other_floor) ? '>' : '';
+				# Two significant figures: the runs spread by more than that,
+				# so "11441x" would claim a precision the plot does not have.
+				my $mag = 10 ** (POSIX::floor(log10($times)) - 1);
+				my $shown = $times < 10 ? sprintf('%.1f', $times)
+				          : sprintf('%.0f', $mag * sprintf('%.0f', $times / $mag));
+				$text = sprintf '%s%sx %s than %s at %s', $bound, $shown,
+					$word, $group, $at;
+			}
+		}
+		push @notes, [ $g->{color}, $text ];
+	}
+	return \@notes;
+}
 
 # One image: every panel of one figure, for one quantity.  Everything that
 # differs between the seconds and the RAM version of a figure is in $q; the
@@ -1434,6 +1553,7 @@ sub draw_figure_set {
 
 		foreach my $fn (@{ $panel_order->{$figure} }) {
 			my %data;
+			my %mean;	# $mean{$group}{$n}: mean over runs, floor applied
 
 			foreach my $group (map { $_->{group} } @groups) {
 				my $group_runs = $series->{$figure}{$fn}{$group} or next;
@@ -1491,6 +1611,7 @@ sub draw_figure_set {
 						$count{ $p->[0] } += 1;
 					}
 				}
+				$mean{$group}{$_} = $sum{$_} / $count{$_} for keys %sum;
 				my @means = map { [ log10($_), log10($sum{$_} / $count{$_}) ] }
 				            grep { $sum{$_} > 0 }
 				            sort { $a <=> $b } keys %sum;
@@ -1511,6 +1632,7 @@ sub draw_figure_set {
 				data        => \%data,
 				color       => { map { $_ => $label_color{$_} } keys %data },
 				title       => pyq($fn),
+				ratios      => ratio_notes(\%mean, $q),
 			};
 		}
 
@@ -1547,6 +1669,31 @@ sub draw_figure_set {
 			# One legend is enough for a whole figure, and "wide" draws its own
 			# in every panel it is left on for.
 			$plots[$i]{'show_legend'} = 0 if $i > 0;
+			# "best" would put it in the top-left corner the ratio notes below
+			# take, which on log-log axes is where rising curves leave room.
+			$plots[$i]{legend} = "loc='lower right'" if $i == 0;
+
+			# The ratio notes, one line per comparison in that line's color,
+			# stacked down from the top-left corner, which is where an O(n)
+			# curve on log-log axes leaves room.  Placed in data coordinates
+			# because Matplotlib::Simple writes "axN.text(...)" with no way to
+			# name axN's own transAxes; set_yticks spans the data, so the tick
+			# range is the panel's corner.  Every panel of a figure shares the
+			# ticks and the size, so one step in log units is one line height
+			# everywhere in it.
+			my $notes = delete $plots[$i]{ratios};
+			next unless @$notes;
+			my $xspan = ($xt[-1] - $xt[0]) || 1;
+			my $yspan = ($yt[-1] - $yt[0]) || 1;
+			my $step  = $yspan * 0.085;	# measured: clears 7.5 pt text at scaley 1.6
+			$plots[$i]{text} = [ map {
+				sprintf "%s, %s, %s, color='%s', ha='left', va='top', "
+				      . "fontsize=7.5, bbox=dict(facecolor='white', alpha=0.75, "
+				      . "edgecolor='none', pad=0.5)",
+					$xt[0] + 0.03 * $xspan,
+					$yt[-1] - 0.03 * $yspan - $_ * $step,
+					pyq($notes->[$_][1]), $notes->[$_][0];
+			} 0 .. $#$notes ];
 		}
 		# The languages are named from the ones this figure actually drew rather
 		# than from @groups, because a .tsv written before the bytes column
@@ -1570,6 +1717,24 @@ sub draw_figure_set {
 
 	printf "%d %s readings were at or below %s and are drawn there\n",
 		$floored, $q->{key}, human_bytes($q->{floor}) if $floored;
+}
+
+# The version of the python3 on PATH, as platform.python_version() gives it --
+# the same call scale.py writes into its version column -- or undef if there is
+# no python3 or it will not say.  List-form pipe open, so no shell is involved.
+sub current_python_version {
+	my $kid;
+	{
+		no warnings 'exec';	# a missing python3 is reported by the caller, not as a fatal warning
+		open $kid, '-|', 'python3', '-c',
+			'import platform; print(platform.python_version())'
+			or return undef;
+	}
+	my $v = <$kid>;
+	close $kid or return undef;
+	return undef unless defined $v;
+	chomp $v;
+	return $v =~ /^\d+(?:\.\d+)+\S*$/ ? $v : undef;
 }
 
 sub plot_all {
@@ -1645,6 +1810,26 @@ sub plot_all {
 		warn "$group was measured under more than one version: @v\n" if @v > 1;
 	}
 
+	# Python's line is labeled with the version of the python3 on PATH now,
+	# not the one python_scaling.tsv recorded: the maintainer's choice
+	# (2026-11-30), so the images name the Python in current use.  python3 is
+	# what the header says to run scale.py with, so the two agree whenever
+	# scale.py has been re-run since the last upgrade; when they differ the
+	# label names a Python that did not take the timings, and this says so.
+	if (exists $versions{Python}) {
+		my $now = current_python_version();
+		if (defined $now) {
+			my @was = sort keys %{ $versions{Python} };
+			print "python_scaling.tsv was measured under Python @was; "
+			    . "labeling it $now, the python3 on PATH now\n"
+				if "@was" ne $now;
+			$label{Python} = "Python $now";
+		} else {
+			warn "could not ask python3 for its version; Python's legend "
+			   . "keeps the one in python_scaling.tsv\n";
+		}
+	}
+
 	my @slope_rows;
 	foreach my $q (@quantities) {
 		next unless $series{ $q->{key} };
@@ -1685,6 +1870,43 @@ if ($do_weigh) {
 	@ARGV == 4 or die "--weigh takes a figure, a group, a function name and an n\n";
 	weigh_one(@ARGV);
 	exit 0;
+}
+
+# --plot needs matplotlib in the Python that Matplotlib::Simple runs, and is the
+# last stage: without this check a default run would spend hours in --measure
+# and only then find out.  The interpreter is asked of Matplotlib::Simple itself
+# (python3, or $MATPLOTLIB_SIMPLE_PYTHON), so the probe is the Python that will
+# draw.
+#
+# Both questions are asked from a child perl rather than by loading
+# Matplotlib::Simple here, because loading it installs Devel::Confess's global
+# $SIG{__DIE__} and grows the heap, and --measure in this same process must not
+# time or weigh anything under either.  List-form system() and pipe open, so a
+# path with spaces is not split by a shell.
+if ($do_plot) {
+	my $ask = 'require Matplotlib::Simple; '
+	        . 'print join "\n", Matplotlib::Simple::Matplotlib::python_command()';
+	open my $kid, '-|', $^X, '-e', $ask
+		or die "cannot start $^X to ask Matplotlib::Simple for its Python: $!\n";
+	my @python = map { chomp; $_ } grep { length } <$kid>;
+	close $kid
+		or die "--plot needs the perl module Matplotlib::Simple, which $^X "
+		     . "could not load (see above)\n";
+	die "--plot: Matplotlib::Simple found no Python 3 interpreter; set "
+	  . "MATPLOTLIB_SIMPLE_PYTHON to one with matplotlib\n" unless @python;
+
+	open my $saved_err, '>&', \*STDERR or die "cannot save STDERR: $!\n";
+	open STDERR, '>', File::Spec->devnull() or die "cannot open devnull: $!\n";
+	my $status = do {
+		no warnings 'exec';	# a missing interpreter is reported below, not as a fatal warning
+		system(@python, '-c', 'import matplotlib');
+	};
+	my $start_err = "$!";	# read before the reopen below overwrites it
+	open STDERR, '>&', $saved_err or die "cannot restore STDERR: $!\n";
+	die "--plot: \"@python -c 'import matplotlib'\" failed"
+	  . ($status == -1 ? " to start ($start_err)" : '')
+	  . "; install matplotlib for that Python, or set MATPLOTLIB_SIMPLE_PYTHON "
+	  . "to one that has it\n" if $status != 0;
 }
 
 write_fixtures() if $do_data;
