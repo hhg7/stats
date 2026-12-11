@@ -144,10 +144,11 @@ and perl 5.10.
 
 `./test.all.perls.pl` builds and tests against every perlbrew perl (`-p` for
 a subset); run it for anything touching `LikeR.xs`. `--list` prints the
-matrix with each perl's NV and IV width. Three perls are there for one
-reason each: `perl-5.32.1` for that release's own bugs, `5.16.3-thr-ld` as
-the only threaded perl older than 5.20, and `5.44.0-debug` for perl's
-internal `assert()`s (see below).
+matrix with each perl's NV and IV width. Four perls are there for a
+reason of their own: `perl-5.32.1` for that release's own bugs,
+`5.16.3-thr-ld` as the only threaded perl older than 5.20, and
+`5.44.0-debug` and `5.12.5-debug` for perl's internal `assert()`s (see
+below).
 
 As a fast check, compile-check all three NV widths without reconfiguring the
 tree (which would clobber the `Makefile`) by generating the `.c` and compiling
@@ -184,10 +185,18 @@ before trusting an NV-width pattern in the reports.
   takes a value. A NULL slot is written directly into an array this code
   owns and has checked has no magic, after `av_extend()` if it is full, as
   `S_av_push_own()` does.
-- `5.44.0-debug` is in the matrix for this. To check another API's assertion
-  without it, generate `LikeR.c` in a scratch copy of the tree, redefine the
-  macro after `#include "XSUB.h"` to abort on the asserted condition, build,
-  and run the whole suite.
+- `5.44.0-debug` is in the matrix for this, and `5.12.5-debug` (long double)
+  for the assertions of perls before 5.14. Their `mg_get()` calls
+  `SvOK_off()` on a cell whose FETCH freed it and returned a reference,
+  which only such a perl asserts against: 0.3505's
+  `t/tied_cell.reshape_mid_copy.t` aborted on a 5.12.2 smoker, and plain
+  perl reading such a cell aborts the same way. gcc 15 builds 5.12.5 with
+  `-DDEBUGGING` only given `-Accflags=-Wno-error=incompatible-pointer-types
+  "-Dmalloctype=void *" -Dfreetype=void` after `patchperl`.
+- To check another API's assertion without a DEBUGGING perl, generate
+  `LikeR.c` in a scratch copy of the tree, redefine the macro after
+  `#include "XSUB.h"` to abort on the asserted condition, build, and run the
+  whole suite.
 
 ### The IV is not always 64 bits
 

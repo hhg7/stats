@@ -148,7 +148,7 @@ my %WriteMakefileArgs = (
   "TEST_REQUIRES" => {
     "Test::Exception" => 0,
     "Test::LeakTrace" => 0,
-    "Test::More" => 0
+    "Test::More" => "0.96"
   },
   # Read from the module rather than pinned here. dzil's [VersionFromModule]
   # fills this in correctly for a release, but the copy checked into the repo
@@ -190,7 +190,7 @@ my %FallbackPrereqs = (
   "Scalar::Util" => "1.22",
   "Test::Exception" => 0,
   "Test::LeakTrace" => 0,
-  "Test::More" => 0
+  "Test::More" => "0.96"
 );
 
 unless ( eval { ExtUtils::MakeMaker->VERSION('6.63_03') } ) {
