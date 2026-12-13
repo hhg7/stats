@@ -273,6 +273,14 @@ away from zero. Only perl's own `%.0f` rounds the same everywhere.
   it; its unbounded `sprintf` forms must forward to the real `vsprintf`,
   not to `vsnprintf` with a huge size, or glibc corrupts perl's output.
 
+- A test compares formatted output with the same formatter at the same
+  precision (`sprintf('%.4g', $x)`), never with perl's stringification
+  (`"" . $x`). Before 5.22 perl leaves the spelling of inf and nan to the C
+  library, and Solaris libc spells an infinity "Inf" below 8 digits and
+  "Infinity" at 8 or more. 0.3506 failed `t/summary.R.t` 66-68 on Solaris
+  5.20.2 this way. A preloaded `gcvt()` that spells it the Solaris way
+  reproduces it on any glibc perl before 5.22.
+
 0.3431's `table_one()` printed 18 of 32 as "18 (56.3%)" on Strawberry 5.24
 and "18 (56.2%)" elsewhere, failing `t/table_one.R.datasets.t` 120. The shim
 reproduced it on Linux, failing that subtest and no other in the suite.
