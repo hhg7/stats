@@ -4,13 +4,18 @@ use 5.044;
 no source::encoding;
 use warnings FATAL => 'all';
 use autodie ':default';
-use DDP {output => 'STDOUT', array_max => 10, show_memsize => 1};
-use Devel::Confess 'color';
+use Cn::Util;
 use Stats::LikeR qw(:all);
 
-my $titanic = read_table('titanic.csv');
-$titanic = cfilter($titanic, remove => ['ticketno', 'embarked']);
-my $sex = agg($titanic, by => 'gender', agg => { gender => ['n']});
+my $titanic = read_table(
+	'titanic.csv',
+	filter    => {gender => sub {$_ eq 'female'}}
+);
+view($titanic);
+my $surv = value_counts($titanic, 'survived');
+p $surv;
+#$titanic = cfilter($titanic, remove => ['ticketno', 'embarked']);
+=my $sex = agg($titanic, by => 'gender', agg => { gender => ['n']});
 view($sex);
 =my $sex_gb = agg($titanic, by => 'gender', agg => { survived => ['sum', 'n', 'mean'] });
 #----

@@ -3,7 +3,7 @@
 require 5.010001;
 use strict;
 package Stats::LikeR;
-our $VERSION = '0.3507';	# quoted: a bare version ending in 0, such as 0.320, is the number 0.32, which the dist would be named
+our $VERSION = '0.3508';	# quoted: a bare version ending in 0, such as 0.320, is the number 0.32, which the dist would be named
 require XSLoader;
 use warnings FATAL => 'all';
 use Exporter 'import';
@@ -112,7 +112,7 @@ my %HELP_ALIAS = (
 	_impute_xs        => 'fillna',
 	_numeric_cells    => 'summary',
 	_format_nv        => 'table_one',
-	_t1_col           => 'table_one',
+	_table_one_xs     => 'table_one',
 	_aoh2hoh_xs       => 'aoh2hoh',
 	_dropna_xs        => 'dropna',
 	_xtab             => 'cramers_v',
@@ -412,8 +412,24 @@ sub _pod_seq {
 	my ($code, $text) = @_;
 	if ($code eq 'E') {
 		return $POD_ENTITY{$text} if exists $POD_ENTITY{$text};
-		return chr(hex $1)        if $text =~ /\A0?[xX]([0-9a-fA-F]+)\z/;
-		return chr($text)         if $text =~ /\A[0-9]+\z/ && $text < 128;
+		# A number is octal with a leading 0, hex after x or 0x, and decimal
+		# otherwise, as Pod::Escapes 1.07 e2charnum() reads it.  help() works
+		# in UTF-8 bytes (_help_len() counts characters by skipping
+		# continuation bytes), so the character comes back UTF-8 encoded.  Up
+		# to 0.3507 a decimal escape of 128 or more came back as its digits,
+		# a hex one as one unencoded character, and E<075> was read as 75.
+		# The digit counts keep hex() and oct() inside 32 bits, where they
+		# warn of nothing.
+		my $cp = $text =~ /\A(0[0-7]{0,9})\z/            ? oct $1
+		       : $text =~ /\A0?[xX]([0-9a-fA-F]{1,7})\z/ ? hex $1
+		       : $text =~ /\A([0-9]{1,9})\z/             ? $1 + 0
+		       : undef;
+		# NUL, surrogates and anything past U+10FFFF stay as written
+		if (defined $cp && $cp > 0 && $cp <= 0x10FFFF && !($cp >= 0xD800 && $cp <= 0xDFFF)) {
+			my $c = chr $cp;
+			utf8::encode($c);
+			return $c;
+		}
 		return $text;
 	}
 	if ($code eq 'L') {                     # L<text|target>, L<target>, L<#anchor>
@@ -793,6 +809,8 @@ sub _html_fold {
 #   * key-based axes are the string-sorted union of keys --
 #       AoH / HoH columns (union across every row), HoA columns,
 #       and HoH rows (the outer keys)
+#   * a flat hash (no ARRAY or HASH value) is one row: its keys are the
+#       columns and its only row is 0
 #
 # Shape is classified by _df_shape (the same detector agg() uses), so a
 # ragged AoA/HoA is tolerated for enumeration: colnames() spans the widest
@@ -833,11 +851,21 @@ sub rownames {
 	if ($shape eq 'HoH') {                        # outer keys ARE the rows
 		@rows = sort keys %$df;
 	} elsif ($shape eq 'HoA') {                   # longest column -> 0 .. n-1
+		# A hash with no ARRAY value is a flat hash, one row of scalars, as
+		# view_hash_scan() (LikeR.xs) and write_table() read it and as R's
+		# data.frame(a = 1, b = 2) has it.  Up to 0.3507 it had no rows here,
+		# though colnames() named its keys.
 		my $n = 0;
+		my $any_col = 0; # 1 = some value is an ARRAY by ref()
 		for my $v (values %$df) {
 			next unless ref $v eq 'ARRAY';
+			$any_col = 1;
+			# An object blessed into a package named ARRAY need not be an
+			# array: it counts as a column, of no rows, as view() counts it.
+			next unless reftype($v) eq 'ARRAY';
 			$n = scalar @$v if scalar @$v > $n;
 		}
+		$n = 1 if !$any_col && %$df;
 		@rows = (0 .. $n - 1);
 	} else {                                      # AoA / AoH: one row per element
 		@rows = (0 .. $#$df);
@@ -1147,6 +1175,33 @@ sub _xlsx_provenance {
 	return ($user, join("\n", @lines));
 }
 
+# _script_path() -- the path of the script that is running, for the provenance
+# line of write_table's .tex and .xlsx output (provenance_path() in the XS), or
+# the working directory when perl has no script name; undef when there is
+# neither.  With FindBin loaded it is $FindBin::RealBin and $FindBin::RealScript,
+# symlinks resolved; otherwise $0, made absolute against the working directory
+# when it is relative.  "perl -e" gives <cwd>/-e.
+#
+# Up to 0.3507 the XS joined the working directory to the base name of the
+# script, so "perl sub/s.pl" named <cwd>/s.pl, which does not exist, and a $0 of
+# C:\x\y.pl, split only at '/', named <cwd>/C:\x\y.pl.  File::Spec knows the
+# platform's separators and its absolute paths.  A die from Cwd::getcwd()
+# propagates; only the require is under local $@, since Cwd.pm runs evals as
+# it compiles and up to 0.341 the first .tex or .xlsx write cleared the
+# caller's $@.
+sub _script_path {
+	{ local $@; require Cwd; require File::Spec; }
+	my $cwd = Cwd::getcwd();
+	$cwd = undef unless defined $cwd && length $cwd;
+	no warnings 'once';
+	my ($bin, $script) = ($FindBin::RealBin, $FindBin::RealScript);
+	return File::Spec->catfile($bin, $script)
+		if defined $bin && length $bin && defined $script && length $script;
+	return $cwd unless defined $0 && length $0;
+	return $0 if File::Spec->file_name_is_absolute($0) || !defined $cwd;
+	return File::Spec->catfile($cwd, $0);
+}
+
 # _sheet_name_clash(@names) -- the first two of a workbook's worksheet names
 # that are the same with case ignored, or nothing.  Excel cannot open a
 # workbook holding both; write_table's XS (wt_sheet_names_distinct()) calls this
@@ -1417,42 +1472,16 @@ sub _untied {
 # is the XS _agg_split() (see the comment above ag_set in LikeR.xs), and the
 # combine the XS _agg_combine().
 {
-	my %AGG_MIN = (          # minimum defined count for the XS numeric reducers
+	# the named numeric reducers, with the minimum defined count each needs; only
+	# the names are read here, and the XS _agg_combine() applies the counts
+	my %AGG_MIN = (
 		mean => 1, median => 1, sum => 1, min => 1, max => 1,
 		sd   => 2, var    => 2,
 	);
-	# the reducers an undef poisons under skipna => 0 (pandas skipna=False)
-	my %AGG_NUMERIC = map { $_ => 1 } qw(mean median sum sd var min max mode);
 	my %AGG_OTHER   = map { $_ => 1 } qw(count n nunique first last mode);
 	# reducers that stringify their cells: a cell they read is copied, not shared
 	# with the caller's frame, because stringifying caches a PV on the SV
 	my %AGG_STRINGIFY = ( mode => 1, nunique => 1 );
-
-	# a named reducer over the defined cells $def, of which the group had $nna
-	# more that were undef
-	sub _agg_reduce_named {
-		my ($func, $def, $nna, $skipna) = @_;
-		# NA policy for numeric reducers when the caller asked for skipna => 0
-		return undef if !$skipna && $nna && $AGG_NUMERIC{$func};
-		if ($func eq 'count')   { return scalar @$def }
-		if ($func eq 'n')       { return @$def + $nna }
-		if ($func eq 'nunique') { my %s; @s{ @$def } = (); return scalar keys %s }
-		if ($func eq 'first')   { return @$def ? $def->[0]  : undef }
-		if ($func eq 'last')    { return @$def ? $def->[-1] : undef }
-		if ($func eq 'mode') {
-			return undef unless @$def;
-			return _agg_mode($def);
-		}
-		die "agg: unknown aggregator '$func'\n" unless exists $AGG_MIN{$func};
-		return undef if @$def < $AGG_MIN{$func};
-		return mean($def)   if $func eq 'mean';
-		return median($def) if $func eq 'median';
-		return sum($def)    if $func eq 'sum';
-		return sd($def)     if $func eq 'sd';
-		return var($def)    if $func eq 'var';
-		return min($def)    if $func eq 'min';
-		return max($def)    if $func eq 'max';
-	}
 
 	# the mode of the defined cells $def, ties going to the smallest number, or
 	# the lowest string when any is not a number; _agg_combine() (LikeR.xs)
@@ -2934,6 +2963,12 @@ sub _unzip_member {
 			Transparent => 0, Strict => $try) and last;
 	}
 	return undef unless $z;
+	# The CRC the local header gives (0 for a streamed member, whose CRC
+	# follows the data), copied before the read: at the end of the member
+	# IO-Compress overwrites CRC32 in the same hash with the CRC of what it
+	# read, so up to 0.3507 the check below compared that CRC with itself and
+	# passed every damaged member.
+	my $hcrc = $z->getHeaderInfo->{CRC32};
 	my $content = '';
 	my ($off, $n) = (0, 0);
 	while (($n = $z->read($content, 1 << 20, $off)) > 0) { $off += $n }
@@ -2941,20 +2976,25 @@ sub _unzip_member {
 	if ($n < 0) {
 		my $why = $z->error;
 		$z->close;
-		_zip_bad($file, "member '$member' is damaged ($why)");
+		_zip_bad($file, "member '$member' is damaged" . (defined $why && length $why ? " ($why)" : ''));
 	}
 	if (!$strict) {
 		# what Strict would have compared, where the local header carries it
 		# (a streamed member's header holds zeros: its sizes and CRC follow)
 		my $h = $z->getHeaderInfo;
-		# the length is a U64 object on the older IO-Compress of perl 5.10.1: not compared there
+		# The length is a U64 object on the older IO-Compress of perl 5.10.1,
+		# read through its 32-bit halves; up to 0.3507 it was not compared
+		# there. A length past 32 bits, or an object without those methods, is
+		# not compared.
 		my $ul = $h->{UncompressedLength};
+		$ul = $ul->getHigh ? undef : $ul->get32bit
+			if ref $ul && $ul->can('getHigh') && $ul->can('get32bit');
 		$ul = undef if ref $ul;
 		_zip_bad($file, "member '$member' is " . length($content) . ' bytes, not the '
 			. "$ul its header gives")
 			if $ul && $ul != length $content;
 		_zip_bad($file, "member '$member' fails its CRC-32 check")
-			if $h->{CRC32} && $h->{CRC32} != _crc32_xs($content);
+			if $hcrc && $hcrc != _crc32_xs($content);
 	}
 	$z->close;
 	return \$content;
@@ -3336,6 +3376,29 @@ sub _xlsx_sheets {
 		delete $_->{pos};
 	}
 	return \@sheets;
+}
+
+# The key of each sheet in a workbook read whole, in sheet order: its name, or
+# for a sheet with none "SheetN", N its position -- or the next N no other
+# sheet is named, since up to 0.3213 an unnamed first sheet and a sheet called
+# "Sheet1" were both keyed "Sheet1", and one of the two tables was silently
+# lost. Messages about an unnamed .ods sheet name it by its key; up to 0.3507
+# they used "SheetN" for position N, which could be another sheet's name.
+sub _book_keys {
+	my ($sheets) = @_;
+	my %taken = map { defined $_->{name} ? ($_->{name} => 1) : () } @$sheets;
+	my @key;
+	for my $i (0 .. $#$sheets) {
+		my $name = $sheets->[$i]{name};
+		if (!defined $name) {
+			my $n = $i + 1;
+			$n++ while $taken{"Sheet$n"};
+			$name = "Sheet$n";
+			$taken{$name} = 1;
+		}
+		push @key, $name;
+	}
+	return @key;
 }
 
 # Resolve a 'sheet' argument (undef -> first; a name; or a 1-based index) to one
@@ -3872,23 +3935,12 @@ sub read_table {
 			die "read_table: worksheet name '$sh->{name}' is used by more than "
 			  . "one sheet of $file\n" if $seen_name{ $sh->{name} }++;
 		}
-		# A sheet with no name is keyed "SheetN", N its position -- or the
-		# next N no other sheet is named, since up to 0.3213 an unnamed
-		# first sheet and a sheet called "Sheet1" were both keyed "Sheet1",
-		# and one of the two tables was silently lost.
-		my %taken = map { defined $_->{name} ? ($_->{name} => 1) : () } @$sheets;
+		my @key = _book_keys($sheets);
 		my %book;
 		for my $i (0 .. $#$sheets) {
-			my $name = $sheets->[$i]{name};
-			if (!defined $name) {
-				my $n = $i + 1;
-				$n++ while $taken{"Sheet$n"};
-				$name = "Sheet$n";
-				$taken{$name} = 1;
-			}
 			# by position, privately: 'sheet' takes a name before a
 			# number, so sheets named "2" and "1" would swap places
-			$book{$name} = read_table($file, %input_args,
+			$book{ $key[$i] } = read_table($file, %input_args,
 				_sheet_ix => $i,
 				_sheets   => $sheets,
 				%once);
@@ -4551,6 +4603,12 @@ sub read_table {
 		}
 
 # --- DATA PROCESSING (operate on $line_ref directly; no row copy)
+		# A workbook's blank row has no row name, and a hoh leaves it out, as
+		# xlsx_ws_row_end() in LikeR.xs does once the plan is in. Up to 0.3507
+		# one that reached this closure -- the first data row under
+		# auto_row_names, whose plan is installed only after it -- died as an
+		# undefined row name.
+		return if $is_book && $otype eq 'hoh' && !grep { defined && length } @$line_ref;
 		$data_row++;
 		if (@$line_ref != @header) {
 			# FIX: alignment errors now say WHICH row is ragged. The words
@@ -4581,8 +4639,9 @@ sub read_table {
 						: $field_wins[ $fld - 1 ] ? $line_hash{ $header[ $fld - 1 ] }
 						: do {
 							my $v = $line_ref->[ $fld - 1 ];
-							( !defined($v) || $v eq ''
-							  || ( $has_na && $na_string{$v} ) ) ? undef : $v
+							my $t = $v;	# tested as a copy, as a written-back value is below
+							( !defined($t) || $t eq ''
+							  || ( $has_na && $na_string{$t} ) ) ? undef : $v
 						};
 					return if !$sub->( $line_ref, \%line_hash );
 					next if $fld == 0;
@@ -4592,9 +4651,15 @@ sub read_table {
 					# empty-string rule and the NA rule stay the same rule.
 					# A field whose name a later field repeats is not the one
 					# %line_hash holds, so it does not overwrite it.
+					# Tested as a copy: an older perl marks a number it
+					# compares as a string a string (an integer before 5.36,
+					# a floating-point number before a release after 5.18),
+					# and colClasses then read it from its text, 15 digits of
+					# it (up to 0.3507; see S_flt_value() in LikeR.xs).
+					my $t = $_;
 					$line_hash{ $header[ $fld - 1 ] }
-						= ( !defined($_) || $_ eq ''
-						    || ( $has_na && $na_string{$_} ) ) ? undef : $_
+						= ( !defined($t) || $t eq ''
+						    || ( $has_na && $na_string{$t} ) ) ? undef : $_
 						if $field_wins[ $fld - 1 ];
 				}
 			}
@@ -4618,7 +4683,8 @@ sub read_table {
 			# every one of its fields, as the fast path's mode 3 does
 			push @data, [ map {
 				my $v = $line_ref->[$_];
-				$v = undef if !defined($v) || $v eq '' || ( $has_na && $na_string{$v} );
+				my $t = $v;	# tested as a copy, as a written-back value is above
+				$v = undef if !defined($t) || $t eq '' || ( $has_na && $na_string{$t} );
 				( defined $v && @cls && $cls[$_] )
 					? _cell_class($v, $cls[$_], $file, $data_row, $header[$_], $_ + 1)
 					: $v
@@ -4658,7 +4724,7 @@ sub read_table {
 			# the sheet as the messages name it: its name, or its position
 			($ix) = grep { $sheets->[$_] == $chosen } 0 .. $#$sheets unless defined $ix;
 			_parse_ods_sheet_xs($$ods_xml, $chosen->{from}, $chosen->{to}, $on_line,
-				$plan, $skip, $file, $chosen->{name} // 'Sheet' . ($ix + 1));
+				$plan, $skip, $file, (_book_keys($sheets))[$ix]);
 		}
 	} else {
 		my $fh = $codec ? _open_decompressed($file, $codec) : undef;
@@ -5473,34 +5539,28 @@ sub _tukey_col {
 	die 'TukeyHSD: unsupported data shape';
 }
 
-# table_one: a stratified descriptive "Table 1".  A variable whose type is not
-# given is continuous when every defined cell looks like a number and one is
-# defined, and otherwise categorical (_t1_col in LikeR.xs decides).
+# table_one: a stratified descriptive "Table 1".  The perl checks the
+# arguments; _table_one_xs (LikeR.xs) reads the frame and builds the rows.  A
+# variable whose type is not given is continuous when every defined cell looks
+# like a number and one is defined, and otherwise categorical.
 
-# p-value + test label for a continuous variable across >=2 groups.
-# @$byg is one arrayref of (numeric, defined) values per group.  Returns
-# (undef, undef) when the test cannot run, as _t1_cat_p() does: t_test() dies
-# on a group of one and on data that are constant, and up to 0.3217 that took
-# the whole table down for the sake of one row.
+# p-value + test label for a continuous variable, for the tests
+# _table_one_xs() does not run itself: Wilcoxon (two groups) or Kruskal-Wallis
+# (more) when nonparametric, and the ANOVA when one of more than two groups
+# has a single observation, which oneway_test() refuses and aov() takes.
+# @$byg is one arrayref of (numeric, defined) values per group, and at least
+# two have values.  Returns (undef, undef) when the test cannot run, as
+# _t1_cat_p() does: up to 0.3217 a test that died took the whole table down
+# for the sake of one row.
 sub _t1_cont_p {
 	my ($byg, $nonpar) = @_;
 	my @g = grep { @$_ >= 1 } @$byg;
-	return (undef, undef) if @g < 2;
 	my @r = eval {
-		if (@g == 2) {
-			my $r = $nonpar ? wilcox_test($g[0], $g[1]) : t_test($g[0], $g[1]);
-			return ($r->{'p_value'}, $nonpar ? 'wilcoxon' : 't-test');
+		if ($nonpar) {
+			return (wilcox_test($g[0], $g[1])->{'p_value'}, 'wilcoxon') if @g == 2;
+			my %by; @by{ map { "g$_" } 0 .. $#g } = @g;
+			return (kruskal_test(\%by)->{'p_value'}, 'kruskal-wallis');
 		}
-		# >2 groups: Kruskal-Wallis (nonparametric) or one-way ANOVA
-		my %by; @by{ map { "g$_" } 0 .. $#g } = @g;
-		return (kruskal_test(\%by)->{'p_value'}, 'kruskal-wallis') if $nonpar;
-		# oneway_test(var_equal => 1) is the F test aov() computes for one
-		# factor -- R's oneway.test(var.equal = TRUE) -- from each group's sum
-		# and sum of squares, where aov() builds and rotates a design: on 1e5
-		# rows in three groups, 8 ms against aov()'s 54.  It refuses a group of
-		# one observation, which aov() takes, so that case still goes to aov().
-		return (oneway_test(\@g, var_equal => 1)->{Group}{'Pr(>F)'}, 'anova')
-			unless grep { @$_ < 2 } @g;
 		my (@x, @lab);
 		for my $i (0 .. $#g) { push @x, @{ $g[$i] }; push @lab, ("g$i") x scalar @{ $g[$i] } }
 		my $aov = aov({ value => \@x, grp => \@lab }, 'value ~ grp');
@@ -5516,8 +5576,9 @@ sub _t1_cat_p {
 	# A variable with a single level gives a 1 x k table, which chisq_test
 	# (like R) collapses to a goodness-of-fit test on the group sizes -- a
 	# different question from the one this column asks.  There is no
-	# association to test, so report none.
-	return (undef, undef) if @$table < 2 || @{ $table->[0] } < 2;
+	# association to test, so report none.  _table_one_xs passes a table only
+	# for two groups or more, so a row is never shorter than 2.
+	return (undef, undef) if @$table < 2;
 	# small expected counts are worth knowing about at the call site, but
 	# table_one summarises dozens of variables at once and the warning would
 	# say nothing about which one
@@ -5527,7 +5588,7 @@ sub _t1_cat_p {
 		};
 		chisq_test($table);
 	};
-	return (undef, undef) if $@ || !$r;
+	return (undef, undef) if $@;
 	return ($r->{'p_value'}, 'chi-squared');
 }
 
@@ -5561,117 +5622,8 @@ sub table_one {
 	my @vars = $opt{vars} ? @{ $opt{vars} }
 	                      : grep { !defined $by || $_ ne $by } @allcols;
 	for my $v (@vars) { die "table_one: column '$v' not found\n" unless $colset{$v} }
-
-	# Each column is fetched as it is summarised rather than all at once: an
-	# AoA, AoH or HoH frame's columns are copies, and holding every one of them
-	# for the whole call was most of the memory this used.
-	my ($bc, $R, $rows) = _frame_cols($df, $shape, defined $by ? [$by] : []);
-
-	# $gidx[$r] is row $r's group, an index into @groups.  The labels are read
-	# over 0 .. $R-1, as every column below is, so that a `by` column shorter
-	# than the frame reads as 'NA' past its end; mapping over the column itself
-	# left those rows with no group, and the warning that raised was fatal.
-	my (@groups, @gidx, @gsize);
-	if (defined $by) {
-		my $bycol = $bc->{$by};
-		my %size;                        # label => rows in that group
-		for my $r (0 .. $R - 1) {
-			my $g = $bycol->[$r];
-			$size{ defined $g ? $g : 'NA' }++;
-		}
-		@groups = sort keys %size;
-		@gsize  = @size{@groups};
-		# Each group is a key of every output row, beside these: a group named
-		# 'test' was overwritten by the label 't-test', and one named 'Overall'
-		# overwrote the column summarising every row.
-		my %fixed = map { $_ => 1 } qw(variable level type p_value test Overall);
-		my @clash = grep { $fixed{$_} } @groups;
-		die "table_one: the '$by' column has a group named '"
-		  . join("', '", @clash) . "', which is also the name of an output column\n"
-			if @clash;
-		my %gpos; @gpos{@groups} = 0 .. $#groups;
-		@gidx = map { my $g = $bycol->[$_]; $gpos{ defined $g ? $g : 'NA' } } 0 .. $R - 1;
-	} else {
-		@groups = ('Overall');
-		@gsize  = ($R);
-		@gidx   = (0) x $R;
-	}
-
-	# Each variable's pass over the rows is _t1_col (LikeR.xs): a continuous
-	# one's numbers by group, a categorical one's level counts by group.  Up to
-	# 0.3424 that pass was perl, over a copy of the column.
-	my ($t1_kind, $t1_src) = $shape eq 'HoA' ? ( 4, undef )
-	                       : $shape eq 'AoA' ? ( 3, $rows )
-	                       :                   ( 1, $rows );	# _t1_col's `kind`
-	my @out;
-	for my $v (@vars) {
-		my $src = $shape eq 'HoA' ? ( ref $df->{$v} eq 'ARRAY' ? $df->{$v} : undef ) : $t1_src;
-		my ($type, $per, $allv) = @{ _t1_col($src, $t1_kind, $v, \@gidx, scalar @groups, $R, $types{$v}) };
-
-		if ($type eq 'continuous') {
-			my %row = (variable => $v, level => '', type => 'continuous');
-			# The numbers keep their row order, and with it mean()'s and sd()'s
-			# last bit; each is `0 + $cell`, made once.
-			my @byg = @$per;
-			for my $gi (0 .. $#groups) {
-				my $gv = $byg[$gi];
-				$row{ $groups[$gi] } = @$gv
-					? _format_nv('f', $digits, mean($gv)) . ' (' . _format_nv('f', $digits, @$gv > 1 ? sd($gv) : 0) . ')'
-					: '';
-			}
-			$row{Overall} = @$allv
-				? _format_nv('f', $digits, mean($allv)) . ' (' . _format_nv('f', $digits, @$allv > 1 ? sd($allv) : 0) . ')'
-				: '';
-			if (defined $by && @groups >= 2) {
-				($row{'p_value'}, $row{test}) = _t1_cont_p(\@byg, $nonpar);
-			}
-			push @out, \%row;
-		}
-		else {
-			# Every (group, level) pair is counted in one pass; the Overall
-			# count of a level is the sum over the groups, since every row is
-			# in exactly one.  A column shorter than the frame counts its rows
-			# past the end as NA.
-			my @gcnt = @$per;                # $gcnt[$gi]{$level} = rows in that group
-			my %allcnt;
-			for my $c (@gcnt) { $allcnt{$_} += $c->{$_} for keys %$c }
-			my @levels = keys %allcnt;
-			# Numeric codes in numeric order -- a string sort put stage 10
-			# between 1 and 2 -- with NA last.  A NaN level has no numeric
-			# order, and <=> returning undef is fatal here, so it keeps the
-			# string sort.
-			my @known = grep { $_ ne 'NA' } @levels;
-			if (@known && !grep { !looks_like_number($_) || $_ != $_ } @known) {
-				@levels = ( (sort { $a <=> $b || $a cmp $b } @known),
-				            (@known < @levels ? 'NA' : ()) );
-			} else {
-				@levels = sort @levels;
-			}
-			my %hdr = (variable => $v, level => '', type => 'categorical');
-			if (defined $by && @groups >= 2) {
-				my @table;
-				for my $lv (@levels) {
-					push @table, [ map { $gcnt[$_]{$lv} || 0 } 0 .. $#groups ];
-				}
-				($hdr{'p_value'}, $hdr{test}) = _t1_cat_p(\@table);
-			}
-			push @out, \%hdr;
-			for my $lv (@levels) {
-				my %row = (variable => $v, level => $lv, type => 'categorical');
-				# _format_nv, not sprintf: a count of 18 in 32 is exactly 56.25%, a tie that
-				# glibc rounds to 56.2 and the MSVCRT of Strawberry Perl 5.24 to 56.3.
-				for my $gi (0 .. $#groups) {
-					my $cnt = $gcnt[$gi]{$lv} || 0;
-					my $tot = $gsize[$gi];
-					$row{ $groups[$gi] } = $tot ? sprintf('%d (%s%%)', $cnt, _format_nv('f', $pdig, 100 * $cnt / $tot)) : '0';
-				}
-				my $cntall = $allcnt{$lv} || 0;
-				$row{Overall} = $R ? sprintf('%d (%s%%)', $cntall, _format_nv('f', $pdig, 100 * $cntall / $R)) : '0';
-				push @out, \%row;
-			}
-		}
-	}
-	return \@out;
+	my %shape_code = ( AoH => 1, HoH => 2, AoA => 3, HoA => 4 );	# _table_one_xs's `shape`
+	return _table_one_xs($df, $shape_code{$shape}, $by, \@vars, \%types, $nonpar, $digits, $pdig);
 }
 
 # Effect sizes (Perl level; compose the XS primitives mean/var/aov).  All
@@ -6344,6 +6296,15 @@ sub hosmer_lemeshow {
 # noise.  age_standardize() reaches this with p = alpha/2, so it is the lower
 # confidence limit at a high conf_level that was affected -- conf_level =>
 # 0.9999 asks for the 5e-5 quantile, and 1 - _igamc could not resolve one.
+#
+# The lower end of the bracket is searched for, downward from $hi by factors
+# of 1024, before bisecting.  The bisection used to start from lo = 0, and its
+# 300 halvings cannot get below hi * 2**-300: a quantile smaller than that came
+# back as hi * 2**-301, e.g. 1.2e-93 for a lower limit that underflows to 0.
+# Integer counts never ask for one (the shape dsr^2 / v is then at least 1);
+# fractional counts or rate => input below about 0.01 per stratum do.  The
+# search stops at $lo == 0 when the quantile is below the smallest positive NV,
+# and the bisection then returns 0, as R's qgamma does.
 sub _qgamma {
 	my ($p, $shape, $scale) = @_;
 	$scale = 1 unless defined $scale;
@@ -6351,11 +6312,16 @@ sub _qgamma {
 	return 9**9**9 if $p >= 1;
 	my ($lo, $hi) = (0, 1);
 	$hi *= 2 while _pgamma_lower($shape, $hi) < $p && $hi < 1e15;
+	$lo = $hi / 1024;
+	while ($lo > 0 && _pgamma_lower($shape, $lo) >= $p) { $hi = $lo; $lo /= 1024 }
 	for (1 .. 300) {
 		my $mid = ($lo + $hi) / 2;
 		last if $mid <= $lo || $mid >= $hi;      # adjacent NVs: nothing left
 		if (_pgamma_lower($shape, $mid) < $p) { $lo = $mid } else { $hi = $mid }
-		last if ($hi - $lo) <= 1e-12 * ($hi + 1e-300);
+		# relative only: $hi is never 0, and an absolute floor (1e-300 up to
+		# 0.3507) stops the search at once below about 1e-312, where the
+		# bracket search above can go on long double and quadmath builds
+		last if ($hi - $lo) <= 1e-12 * $hi;
 	}
 	return $scale * ($lo + $hi) / 2;
 }
@@ -6528,14 +6494,23 @@ sub _anova_fits {
 		$scale = defined $opt{dispersion} ? $opt{dispersion} : $resdev[$big] / $resdf[$big];
 		$df_scale = $resdf[$big];
 	} else {
-		# anova.glmlist: family$dispersion is 1 for binomial and poisson and
-		# NA for gaussian; a negbin at a fixed theta has its variance fully
-		# specified, and is treated like poisson (see glm's dispersion).
+		# anova.glmlist (R 4.6.1 src/library/stats/R/glm.R): family$dispersion
+		# is 1 for binomial and poisson and NA for gaussian; a negbin at a
+		# fixed theta has its variance fully specified, and is treated like
+		# poisson (see glm's dispersion).  A supplied dispersion makes the
+		# default test Chisq.  The scale's df follow family$dispersion alone --
+		# Inf for 1, the residual df for NA -- and only a family without one,
+		# as MASS's negative.binomial(), looks at whether the supplied
+		# dispersion is 1.  Up to 0.3507 every family did, so dispersion => 1
+		# gave a gaussian F test infinite df, and dispersion => 2 a poisson
+		# one finite df.
 		my $known = $fam ne 'gaussian';
-		$test = defined $opt{test} ? $opt{test} : ($known ? 'Chisq' : 'F');
+		$test = defined $opt{test} ? $opt{test}
+		      : (defined $opt{dispersion} || $known) ? 'Chisq' : 'F';
 		$scale = defined $opt{dispersion} ? $opt{dispersion} : $m[$big]{dispersion};
-		$df_scale = (defined $opt{dispersion} ? $opt{dispersion} == 1 : $known)
-		          ? 9**9**9 : $resdf[$big];
+		$df_scale = $fam eq 'negbin'
+		          ? ((defined $opt{dispersion} ? $opt{dispersion} == 1 : 1) ? 9**9**9 : $resdf[$big])
+		          : $known ? 9**9**9 : $resdf[$big];
 		if ($test eq 'F' && $df_scale == 9**9**9) {
 			warn(($fam eq 'binomial' || $fam eq 'poisson')
 			     ? "anova: using F test with a '$fam' family is inappropriate\n"
@@ -6728,7 +6703,8 @@ sub INFLATE {
 # one holding half the table.
 #
 # A failure goes back the PerlIO way, as -1 from PUSHED or WRITE; the XS turns
-# it into a croak naming the file. PUSHED leaves its reason in $error.
+# it into a croak naming the file. PUSHED leaves its reason in $error, and so
+# does POPPED, which has no return value the XS can see.
 package Stats::LikeR::_Compress;
 
 our $error;
@@ -6744,28 +6720,48 @@ sub PUSHED {
 	return bless { z => $z, closed => 0 }, $class;
 }
 
+# A compressor that fails is no system call, so errno is cleared before -1
+# goes back: the XS reports errno at the first failure as the reason, and up to
+# 0.3507 a failed DEFLATE was reported with whatever errno held, such as
+# "Inappropriate ioctl for device" from perl's isatty() check at the open.
 sub WRITE {
 	my ($self, $buf, $fh) = @_;
 	my $out = '';
-	return -1 unless $self->DEFLATE($buf, $out);
+	unless ($self->DEFLATE($buf, $out)) {
+		$! = 0;
+		return -1;
+	}
 	return -1 if length $out && !print {$fh} $out;
 	return length $buf;
 }
 
 sub FLUSH { 0 }
 
+# CLOSE and POPPED are also called on a layer whose PUSHED failed, and then
+# $_[0] is the class name, not an object (PerlIO::via keeps whatever PUSHED was
+# called on).  Up to 0.3507 they dereferenced it under strict refs, so a
+# compressor that could not start died with "Can't use string
+# ("Stats::LikeR::_Gzip") as a HASH ref" instead of write_table's own message,
+# and again during global destruction.
 sub CLOSE {
-	$_[0]{closed} = 1;
+	$_[0]{closed} = 1 if ref $_[0];
 	return 0;
 }
 
 sub POPPED {
 	my ($self, $fh) = @_;
-	return if $self->{closed} || !$self->{z};
+	return if !ref $self || $self->{closed} || !$self->{z};
 	my $out = '';
-	# a failure here shows up as the error flag or the close of the layer
-	# below, which is what the XS checks next
-	print {$fh} $out if $self->FINISH($out) && length $out;
+	# A failed print shows up as the error flag or the close of the layer
+	# below, which the XS checks next.  A FINISH that fails leaves no flag, so
+	# it says so in $error, which the XS also checks: up to 0.3507 the stream
+	# was then left without its end and write_table() returned as if it had
+	# written the file.
+	if ($self->FINISH($out)) {
+		print {$fh} $out if length $out;
+	} else {
+		$error = 'the compressed stream could not be finished';
+	}
 	$self->{z} = undef;
 	return;
 }
@@ -14604,7 +14600,7 @@ or
  max(@arr, 4, 5)
 
 max will die if any undefined values are provided. A C<NaN> anywhere in the input makes the answer C<NaN>, as it does in R.
-An integer answer above 2**53 is returned as that integer, not rounded to a floating-point value; elements of a tied array, and tied or overloaded elements, are still answered as a floating-point value.
+An integer answer above 2**53 is returned as that integer, not rounded to a floating-point value. A value that ties with it as a floating-point value and is not an integer argument may be the true answer, and the answer is then the floating-point value: on a double build C<min(9007199254740992.0, 9007199254740993)> is C<9007199254740992>. Elements of a tied array, tied or overloaded elements, and numeric strings that are not integers count as such values when they tie.
 See L</"Compared with List::Util"> under C<sum> for the other ways it differs from List::Util's C<max>.
 
 =head2 mcnemar_test
@@ -14757,9 +14753,11 @@ mean will die if any undefined values are provided
 The sum behind it is compensated: the rounding error of every addition is
 carried along and added back, which is how C<mean> matches R's long-double
 accumulation on a perl whose NV is a double. C<mean([1e16, 1, -1e16, 1])> is
-0.5, as it is in R. A sum that overflows although no value is infinite is
-taken again with each value divided by the count first, so
-C<mean([1e308, 1e308])> is C<1e308>, again as in R.
+0.5, as it is in R. A sum that does not come out finite is taken again with
+each value divided by the count first, so C<mean([1e308, 1e308])> is C<1e308>
+and C<mean([1e308, 1e308, -Inf])> is C<-Inf>, again as in R. A sum that
+overflows to C<+Inf> in one part and C<-Inf> in another comes out C<NaN>, and is
+taken again for the same reason.
 
 =head2 median
 
@@ -14892,7 +14890,7 @@ or
  min(@arr, 4, 5)
 
 min will die if any undefined values are provided. A C<NaN> anywhere in the input makes the answer C<NaN>, as it does in R.
-An integer answer above 2**53 is returned as that integer, not rounded to a floating-point value; elements of a tied array, and tied or overloaded elements, are still answered as a floating-point value.
+An integer answer above 2**53 is returned as that integer, not rounded to a floating-point value. A value that ties with it as a floating-point value and is not an integer argument may be the true answer, and the answer is then the floating-point value: on a double build C<min(9007199254740992.0, 9007199254740993)> is C<9007199254740992>. Elements of a tied array, tied or overloaded elements, and numeric strings that are not integers count as such values when they tie.
 See L</"Compared with List::Util"> under C<sum> for the other ways it differs from List::Util's C<min>.
 
 =head2 mode
@@ -17802,6 +17800,8 @@ so yield 0-based indices, again matching C<view>:
 
 =item * C<HoH> — the string-sorted outer keys (the row labels)
 
+=item * a flat hash, whose values are neither array nor hash refs — C<0>, its one row
+
 =back
 
 In scalar context it returns the count, so C<scalar rownames($df)> equals
@@ -17821,7 +17821,7 @@ C<nrow($df)> for a rectangular frame.
 =head3 notes
 
 Shape is detected with the same C<_df_shape> classifier C<agg> uses, so both
-functions accept exactly the frames C<agg>/C<view> accept. A ragged frame is
+functions accept exactly the frames C<agg> accepts. A ragged frame is
 tolerated for enumeration: C<colnames> spans the widest row and C<rownames>
 the longest column. An empty frame returns an empty list. Because the
 classifier is C<ref>-based (not C<reftype>), pass an unblessed frame — blessed
@@ -18299,6 +18299,10 @@ C<sum> is compensated, as C<mean> is (see there), so C<sum([1e16, 1, -1e16, 1])>
 is 2, R's answer, where a plain left-to-right sum in a double gives 0. It
 costs about half a nanosecond more per element than a plain sum.
 
+A total that overflows is taken again with every value scaled by a power of
+two, which is exact, so C<sum([1e308, 1e308, -1e308])> is C<1e308> and
+C<sum([1e308, 1e308, -Inf])> is C<-Inf>, as in R.
+
 =head3 Compared with List::Util
 
 C<min>, C<max> and C<sum> pass List::Util's own tests for the same names
@@ -18576,6 +18580,9 @@ C<variable>, C<level>, C<type>, C<p_value>, C<test> or C<Overall> is an error. A
 C<types> value must be C<continuous> or C<categorical>. Categorical levels are
 listed in string order, except that levels which are all numbers are listed in
 numeric order, with C<NA> last.
+
+A hash with no array among its values, such as C<< { a =E<gt> 1, b =E<gt> 'x' } >>, is one
+row, as C<rownames> reads it; up to 0.3507 C<table_one> found no rows in it.
 
 =head2 t_test
 
@@ -20079,7 +20086,7 @@ A field is quoted when it holds a quote (which is doubled), a line break or the 
 
 A reference anywhere in the table is an error, in a header cell (C<col_names>, or an AoA's first row) as in a data cell. For an AoA, an C<undef> in C<col_names> is an empty header cell in its place, since an AoA's columns are positional; for every other shape, which looks its columns up by name, it is skipped.
 
-C<write_table> determines comma and tab-separated delimiters from the filename, but will override if C<sep> or C<delim> are explicitly set. A separator may be more than one character, but not empty, and may not contain a NUL, a quote, a CR or a LF: a file written with one of those could not be split into its fields again. A file name containing a NUL is an error too, as it is to perl's C<open>.
+C<write_table> determines comma and tab-separated delimiters from the filename, but will override if C<sep> or C<delim> are explicitly set. Every extension C<write_table> reads a format from -- C<.tsv>, C<.tex>, C<.xlsx>, C<.gz> and C<.bz2> -- is matched in any case, as C<read_table> matches it, so C<Data.Tsv> is tab-separated and C<Book.Xlsx> is a workbook. Up to 0.3507 only the all-lowercase and all-uppercase spellings were recognized, and C<Data.Tsv> was written comma-separated. A separator may be more than one character, but not empty, and may not contain a NUL, a quote, a CR or a LF: a file written with one of those could not be split into its fields again. A file name containing a NUL is an error too, as it is to perl's C<open>.
 Args can also be accepted:
 
  write_table( 'data' => \%flat, 'file' => $f );
@@ -20087,7 +20094,7 @@ Args can also be accepted:
 =head3 compressed files (C<.gz>, C<.bz2>)
 
 A file name ending in C<.gz> is written gzip-compressed, and one ending in
-C<.bz2> bzip2-compressed:
+C<.bz2> bzip2-compressed, in any case (C<.GZ> and C<.Gz> too):
 
  write_table(\@rows, 'cohort.tsv.gz');     # tab-separated, then gzipped
  write_table(\@rows, 'cohort.csv.bz2');
@@ -20138,7 +20145,7 @@ C<write_table> can write the output file as a LaTeX C<tabular> instead of a deli
  write_table(\@data_aoh, 'table.tex');            # .tex name selects LaTeX
  write_table(\@data_aoh, $tmp_file, 'tex' => 1);  # force LaTeX for any name
 
-The file begins with a C<< %written by E<lt>cwdE<gt>/E<lt>scriptE<gt> >> provenance comment (the working directory and script name). The header row is bold and the table is ruled with C<\hline>. As with every other format, C<row_names> is B<off> unless you ask for it, except for a HoH: pass C<< row_names =E<gt> 1 >> to prepend a label column of 1-based indices. A HoH writes its outer keys as that column by default, and C<< row_names =E<gt> 0 >> drops them. Cell text is LaTeX-escaped: C<#>, C<_>, C<%>, and C<&> are backslash-escaped, C<< E<lt> >> and C<< E<gt> >> become C<\textless{}> and C<\textgreater{}> (in LaTeX's default font encoding a bare C<< E<lt> >> prints as C<¡>; inside C<$...$> the two macros still print, with a LaTeX warning), and a cell consisting solely of C<\includesvg{...svg}> is passed through untouched. The other LaTeX specials — C<\>, C<$>, C<{>, C<}>, C<^> and C<~> — are left alone on purpose, so that a cell can hold LaTeX of its own: inline math such as C<$p^2$>, or a macro such as C<\textit{x}>. A cell that means one of them literally writes it escaped (C<\$>, C<\{>, C<\textasciicircum{}>). A table with no columns at all is an error, since LaTeX rejects one, and it is refused before the file is opened. The C<tex_*> options tune the output:
+The file begins with a C<< %written by E<lt>scriptE<gt> >> provenance comment: the path of the script that wrote the file, made absolute against the working directory (from C<$FindBin::RealBin> and C<$FindBin::RealScript> when C<FindBin> is loaded; C<< E<lt>cwdE<gt>/-e >> under C<perl -e>). Up to 0.3507 it was the working directory joined to the script's base name, which named a file that did not exist when the script was run from another directory. The header row is bold and the table is ruled with C<\hline>. As with every other format, C<row_names> is B<off> unless you ask for it, except for a HoH: pass C<< row_names =E<gt> 1 >> to prepend a label column of 1-based indices. A HoH writes its outer keys as that column by default, and C<< row_names =E<gt> 0 >> drops them. Cell text is LaTeX-escaped: C<#>, C<_>, C<%>, and C<&> are backslash-escaped, C<< E<lt> >> and C<< E<gt> >> become C<\textless{}> and C<\textgreater{}> (in LaTeX's default font encoding a bare C<< E<lt> >> prints as C<¡>; inside C<$...$> the two macros still print, with a LaTeX warning), and a cell consisting solely of C<\includesvg{...svg}> is passed through untouched. The other LaTeX specials — C<\>, C<$>, C<{>, C<}>, C<^> and C<~> — are left alone on purpose, so that a cell can hold LaTeX of its own: inline math such as C<$p^2$>, or a macro such as C<\textit{x}>. A cell that means one of them literally writes it escaped (C<\$>, C<\{>, C<\textasciicircum{}>). A table with no columns at all is an error, since LaTeX rejects one, and it is refused before the file is opened. The C<tex_*> options tune the output:
 
  write_table(\@rows, 'table.tex',
      'tex_col_align'    => 'l',                   # 'c' (default), 'l', or 'r'
@@ -20252,7 +20259,7 @@ still works; its worksheet is gathered in memory first. A workbook larger than
 
 Mirroring C<Excel::Writer::XLSX>'s
 C<< $workbook-E<gt>set_properties(comments =E<gt> comments()) >>, the same
-C<< written by E<lt>cwdE<gt>/E<lt>scriptE<gt> >> provenance line the LaTeX writer emits is stored in
+C<< written by E<lt>scriptE<gt> >> provenance line the LaTeX writer emits is stored in
 the workbook's document B<comments> property (C<dc:description> in
 C<docProps/core.xml>). Lines naming the login name (C<user:>), the host name
 (C<host:>), the perl version (C<perl: v5.44.0>) and the C<Stats::LikeR> version

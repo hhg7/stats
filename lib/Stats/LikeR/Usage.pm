@@ -918,7 +918,8 @@ options:
                          in pandas: a count, an array ref of indices, or a code
                          ref passed each index (default: none)
   sheet => SHEET         .xlsx and .ods only: a sheet name or 1-based index
-                         (default: the first sheet)
+                         (default: the only sheet; a workbook of several comes
+                         back as a hash of tables keyed by sheet name)
   explode => {0,1}       VCF only: split each sample column by its FORMAT keys
                          (default: 1)
 

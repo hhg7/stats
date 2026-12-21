@@ -5361,7 +5361,7 @@ or
     max(@arr, 4, 5)
 
 max will die if any undefined values are provided. A `NaN` anywhere in the input makes the answer `NaN`, as it does in R.
-An integer answer above 2\*\*53 is returned as that integer, not rounded to a floating-point value; elements of a tied array, and tied or overloaded elements, are still answered as a floating-point value.
+An integer answer above 2\*\*53 is returned as that integer, not rounded to a floating-point value. A value that ties with it as a floating-point value and is not an integer argument may be the true answer, and the answer is then the floating-point value: on a double build `min(9007199254740992.0, 9007199254740993)` is `9007199254740992`. A numeric string that is not an integer counts as its floating-point value. Elements of a tied array, and tied or overloaded elements, are not read twice, so when one ties the answer is the floating-point value.
 See [Compared with List::Util](#compared-with-listutil) under `sum` for the other ways it differs from List::Util's `max`.
 
 ## mcnemar_test
@@ -5433,9 +5433,11 @@ mean will die if any undefined values are provided
 The sum behind it is compensated: the rounding error of every addition is
 carried along and added back, which is how `mean` matches R's long-double
 accumulation on a perl whose NV is a double. `mean([1e16, 1, -1e16, 1])` is
-0.5, as it is in R. A sum that overflows although no value is infinite is
-taken again with each value divided by the count first, so
-`mean([1e308, 1e308])` is `1e308`, again as in R.
+0.5, as it is in R. A sum that does not come out finite is taken again with
+each value divided by the count first, so `mean([1e308, 1e308])` is `1e308`
+and `mean([1e308, 1e308, -Inf])` is `-Inf`, again as in R. A sum that
+overflows to `+Inf` in one part and `-Inf` in another comes out `NaN`, and is
+taken again for the same reason.
 
 ## median
 
@@ -5554,7 +5556,7 @@ or
     min(@arr, 4, 5)
 
 min will die if any undefined values are provided. A `NaN` anywhere in the input makes the answer `NaN`, as it does in R.
-An integer answer above 2\*\*53 is returned as that integer, not rounded to a floating-point value; elements of a tied array, and tied or overloaded elements, are still answered as a floating-point value.
+An integer answer above 2\*\*53 is returned as that integer, not rounded to a floating-point value. A value that ties with it as a floating-point value and is not an integer argument may be the true answer, and the answer is then the floating-point value: on a double build `min(9007199254740992.0, 9007199254740993)` is `9007199254740992`. A numeric string that is not an integer counts as its floating-point value. Elements of a tied array, and tied or overloaded elements, are not read twice, so when one ties the answer is the floating-point value.
 See [Compared with List::Util](#compared-with-listutil) under `sum` for the other ways it differs from List::Util's `min`.
 
 ## mode
@@ -7544,6 +7546,7 @@ so yield 0-based indices, again matching `view`:
   * `AoA` / `AoH` — `0 .. $#$df` (one index per top-level element)
   * `HoA` — `0 .. longest_column-1`
   * `HoH` — the string-sorted outer keys (the row labels)
+  * a flat hash, whose values are neither array nor hash refs — `0`, its one row
 
 In scalar context it returns the count, so `scalar rownames($df)` equals
 `nrow($df)` for a rectangular frame.
@@ -7562,7 +7565,7 @@ In scalar context it returns the count, so `scalar rownames($df)` equals
 ### notes
 
 Shape is detected with the same `_df_shape` classifier `agg` uses, so both
-functions accept exactly the frames `agg`/`view` accept. A ragged frame is
+functions accept exactly the frames `agg` accepts. A ragged frame is
 tolerated for enumeration: `colnames` spans the widest row and `rownames`
 the longest column. An empty frame returns an empty list. Because the
 classifier is `ref`-based (not `reftype`), pass an unblessed frame — blessed
@@ -7983,6 +7986,10 @@ which passing a reference is shorter and much easier to read.  Stats::LikeR, how
 is 2, R's answer, where a plain left-to-right sum in a double gives 0. It
 costs about half a nanosecond more per element than a plain sum.
 
+A total that overflows is taken again with every value scaled by a power of
+two, which is exact, so `sum([1e308, 1e308, -1e308])` is `1e308` and
+`sum([1e308, 1e308, -Inf])` is `-Inf`, as in R.
+
 ### Compared with List::Util
 
 `min`, `max` and `sum` pass List::Util's own tests for the same names
@@ -8125,6 +8132,9 @@ Because each group is a key of every row, a `by` column with a group named
 `types` value must be `continuous` or `categorical`. Categorical levels are
 listed in string order, except that levels which are all numbers are listed in
 numeric order, with `NA` last.
+
+A hash with no array among its values, such as `{ a => 1, b => 'x' }`, is one
+row, as `rownames` reads it; up to 0.3507 `table_one` found no rows in it.
 
 ## t_test
 
@@ -9061,14 +9071,14 @@ A field is quoted when it holds a quote (which is doubled), a line break or the 
 
 A reference anywhere in the table is an error, in a header cell (`col_names`, or an AoA's first row) as in a data cell. For an AoA, an `undef` in `col_names` is an empty header cell in its place, since an AoA's columns are positional; for every other shape, which looks its columns up by name, it is skipped.
 
-`write_table` determines comma and tab-separated delimiters from the filename, but will override if `sep` or `delim` are explicitly set. A separator may be more than one character, but not empty, and may not contain a NUL, a quote, a CR or a LF: a file written with one of those could not be split into its fields again. A file name containing a NUL is an error too, as it is to perl's `open`.
+`write_table` determines comma and tab-separated delimiters from the filename, but will override if `sep` or `delim` are explicitly set. Every extension `write_table` reads a format from -- `.tsv`, `.tex`, `.xlsx`, `.gz` and `.bz2` -- is matched in any case, as `read_table` matches it, so `Data.Tsv` is tab-separated and `Book.Xlsx` is a workbook. Up to 0.3507 only the all-lowercase and all-uppercase spellings were recognized, and `Data.Tsv` was written comma-separated. A separator may be more than one character, but not empty, and may not contain a NUL, a quote, a CR or a LF: a file written with one of those could not be split into its fields again. A file name containing a NUL is an error too, as it is to perl's `open`.
 Args can also be accepted:
 
     write_table( 'data' => \%flat, 'file' => $f );
 
 ### compressed files (`.gz`, `.bz2`)
 A file name ending in `.gz` is written gzip-compressed, and one ending in
-`.bz2` bzip2-compressed:
+`.bz2` bzip2-compressed, in any case (`.GZ` and `.Gz` too):
 
     write_table(\@rows, 'cohort.tsv.gz');     # tab-separated, then gzipped
     write_table(\@rows, 'cohort.csv.bz2');
@@ -9108,7 +9118,7 @@ The colour is unconditional; it is not suppressed when standard output is a pipe
 
     write_table(\@data_aoh, 'table.tex');            # .tex name selects LaTeX
     write_table(\@data_aoh, $tmp_file, 'tex' => 1);  # force LaTeX for any name
-The file begins with a `%written by <cwd>/<script>` provenance comment (the working directory and script name). The header row is bold and the table is ruled with `\hline`. As with every other format, `row_names` is **off** unless you ask for it, except for a HoH: pass `row_names => 1` to prepend a label column of 1-based indices. A HoH writes its outer keys as that column by default, and `row_names => 0` drops them. Cell text is LaTeX-escaped: `#`, `_`, `%`, and `&` are backslash-escaped, `<` and `>` become `\textless{}` and `\textgreater{}` (in LaTeX's default font encoding a bare `<` prints as `¡`; inside `$...$` the two macros still print, with a LaTeX warning), and a cell consisting solely of `\includesvg{...svg}` is passed through untouched. The other LaTeX specials — `\`, `$`, `{`, `}`, `^` and `~` — are left alone on purpose, so that a cell can hold LaTeX of its own: inline math such as `$p^2$`, or a macro such as `\textit{x}`. A cell that means one of them literally writes it escaped (`\$`, `\{`, `\textasciicircum{}`). A table with no columns at all is an error, since LaTeX rejects one, and it is refused before the file is opened. The `tex_*` options tune the output:
+The file begins with a `%written by <script>` provenance comment: the path of the script that wrote the file, made absolute against the working directory (from `$FindBin::RealBin` and `$FindBin::RealScript` when `FindBin` is loaded; `<cwd>/-e` under `perl -e`). Up to 0.3507 it was the working directory joined to the script's base name, which named a file that did not exist when the script was run from another directory. The header row is bold and the table is ruled with `\hline`. As with every other format, `row_names` is **off** unless you ask for it, except for a HoH: pass `row_names => 1` to prepend a label column of 1-based indices. A HoH writes its outer keys as that column by default, and `row_names => 0` drops them. Cell text is LaTeX-escaped: `#`, `_`, `%`, and `&` are backslash-escaped, `<` and `>` become `\textless{}` and `\textgreater{}` (in LaTeX's default font encoding a bare `<` prints as `¡`; inside `$...$` the two macros still print, with a LaTeX warning), and a cell consisting solely of `\includesvg{...svg}` is passed through untouched. The other LaTeX specials — `\`, `$`, `{`, `}`, `^` and `~` — are left alone on purpose, so that a cell can hold LaTeX of its own: inline math such as `$p^2$`, or a macro such as `\textit{x}`. A cell that means one of them literally writes it escaped (`\$`, `\{`, `\textasciicircum{}`). A table with no columns at all is an error, since LaTeX rejects one, and it is refused before the file is opened. The `tex_*` options tune the output:
 
     write_table(\@rows, 'table.tex',
         'tex_col_align'    => 'l',                   # 'c' (default), 'l', or 'r'
@@ -9215,7 +9225,7 @@ still works; its worksheet is gathered in memory first. A workbook larger than
 
 Mirroring `Excel::Writer::XLSX`'s
 `$workbook->set_properties(comments => comments())`, the same
-`written by <cwd>/<script>` provenance line the LaTeX writer emits is stored in
+`written by <script>` provenance line the LaTeX writer emits is stored in
 the workbook's document **comments** property (`dc:description` in
 `docProps/core.xml`). Lines naming the login name (`user:`), the host name
 (`host:`), the perl version (`perl: v5.44.0`) and the `Stats::LikeR` version
