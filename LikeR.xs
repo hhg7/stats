@@ -7102,7 +7102,8 @@ and here without it, for an exact 3.03010. The caller adds it to the
 difference it tests.
 
 An infinite value makes the mean +-Inf (NaN with both signs) and the sd NaN,
-which is what R returns; so is a single value's sd.*/
+which is what R returns; so is a single value's sd. A NaN, which only a paired
+test's Inf - Inf difference puts here, makes both NaN, as in R.*/
 static void t_test_moments(const NV *restrict x, size_t n, NV *restrict mean_out,
 	NV *restrict lo_out, NV *restrict sd_out) {
 	NV amax = 0.0;
@@ -7112,7 +7113,9 @@ static void t_test_moments(const NV *restrict x, size_t n, NV *restrict mean_out
 		for (size_t i = 0; i < n; i++) s += x[i];
 		*mean_out = (n > 0) ? s / (NV)n : NV_NAN;
 		*lo_out   = 0.0;
-		*sd_out   = (n > 1 && amax == 0.0) ? 0.0 : NV_NAN;
+		/*s, not amax, says the values are all zeros: nv_fmax() passes over a
+		NaN, which a paired test's Inf - Inf difference is.*/
+		*sd_out   = (n > 1 && s == 0.0) ? 0.0 : NV_NAN;
 		return;
 	}
 	int e; //frexp() takes an int *
@@ -14659,6 +14662,43 @@ static int c2c_num(pTHX_ SV **ep, NV *out) {
 	return 0;
 }
 
+/*call_sv() for a sub the user wrote, run on a context stack of its own.
+
+`next`, `last`, `redo` and `goto` look for their loop up the context stack. On
+the caller's stack they found one past the C function running the sub, a loop of
+the script's or of LikeR.pm's own, and unwound to it with that function still
+running, which crashed every callback up to 0.3507. On a new stack there is none
+to find and perl dies with "Can't "next" outside a loop block", as it does in a
+tied method, which it runs the same way. G_EVAL is no protection: perl leaves an
+eval as readily as a sub.
+
+A drop-in for call_sv(): the arguments are taken from above the mark on the
+current stack and the results left there, so the caller needs its usual SPAGAIN.
+sv has no restrict: the sub can reach it.*/
+static I32 call_user_sv(pTHX_ SV *sv, I32 flags) {
+	dSP;
+	dMARK;
+	SV **args = MARK + 1; //no restrict: perl's stack. It stays put while another is current
+	const SSize_t nargs = SP - MARK;
+	SP = MARK; //the arguments are off this stack as far as perl knows, but not overwritten
+	PUSHSTACKi(PERLSI_UNKNOWN);
+	PUSHMARK(SP);
+	EXTEND(SP, nargs);
+	for (SSize_t i = 0; i < nargs; i++)
+		PUSHs(args[i]);
+	PUTBACK;
+	const I32 count = call_sv(sv, flags); //a die unwinds this stack too
+	SPAGAIN;
+	SV **res = SP - count + 1; //no restrict, and safe after POPSTACK, for the same reason
+	POPSTACK;
+	SPAGAIN;
+	EXTEND(SP, count);
+	for (I32 i = 0; i < count; i++)
+		PUSHs(res[i]);
+	PUTBACK;
+	return count;
+}
+
 static SV* c2c_call(pTHX_ SV *cv, SV *rv1, SV *rv2) {
 	dSP;
 	ENTER;
@@ -14668,7 +14708,7 @@ static SV* c2c_call(pTHX_ SV *cv, SV *rv1, SV *rv2) {
 	PUSHs(rv1);
 	PUSHs(rv2);
 	PUTBACK;
-	unsigned count = call_sv(cv, G_SCALAR);
+	unsigned count = call_user_sv(aTHX_ cv, G_SCALAR);
 	SPAGAIN;
 	SV *ret = (count > 0) ? newSVsv(POPs) : newSV(0);
 	PUTBACK;
@@ -14730,16 +14770,16 @@ static bool filt_call(pTHX_ SV *code, SV *row, HE *key_he, SSize_t i, SV **hold)
 		SvREFCNT_inc_simple_void_NN(row);
 		SAVEFREESV(row);
 	}
-	SAVE_DEFSV;
 	SV *row_rv = newRV_inc(row);
 	SAVEFREESV(row_rv);
+	SAVE_DEFSV; //after SAVEFREESV, so $_ is restored before row_rv, and what the sub left in it, is freed
 	DEFSV_set(row_rv);
 	PUSHMARK(SP);
 	EXTEND(SP, 2);
 	PUSHs(row_rv);
 	PUSHs(key_he ? hv_iterkeysv(key_he) : sv_2mortal(newSViv((IV)i)));
 	PUTBACK;
-	(void)call_sv(code, G_SCALAR);
+	(void)call_user_sv(aTHX_ code, G_SCALAR);
 	SPAGAIN;
 	{
 		SV *res = POPs; //POP once; SvTRUE is a multi-eval macro
@@ -14764,7 +14804,8 @@ the block is handed the real row: a write through $_->{col} reaches the frame.
 
 A missing cell (past the end of a short column, a hole) is a fresh undef that
 belongs to the view alone, so writing to it is dropped rather than growing the
-column. A non-array entry of the frame is aliased the same way on every row.*/
+column. A non-array entry of the frame is aliased the same way on every row; a
+blessed array is one of those, as it is for the perl half of assign().*/
 typedef struct {
 	size_t nkeys;
 	SV **key; // the frame's key SVs (shared HEKs, so they carry their hash)
@@ -14776,22 +14817,28 @@ typedef struct {
 /*Point every view entry at row i's cell. `view` has no restrict: it is a perl
 hash the block can reach and modify, through $_ or a reference it kept.*/
 static void hoa_view_fill(pTHX_ HV *view, const hoa_view *restrict v, SSize_t i) {
-	/*A block that added or deleted keys leaves the view a different size; start
-	it over, so that a key it added does not appear in the next row's view.*/
-	if ((size_t)HvUSEDKEYS(view) != v->nkeys)
-		hv_clear(view);
-	for (size_t k = 0; k < v->nkeys; k++) {
-		SV *cell;
-		if (v->col[k]) {
-			SV **cp = av_fetch(v->col[k], i, 0);
-			// &PL_sv_undef is read-only; aliasing it would make a write die
-			cell = (cp && *cp && *cp != &PL_sv_undef) ? SvREFCNT_inc_simple_NN(*cp) : newSV(0);
-		} else
-			cell = SvREFCNT_inc_simple_NN(v->val[k]);
-		HE *he = hv_fetch_ent(view, v->key[k], 1, v->hash[k]); //lvalue: re-creates a key the block deleted
-		SV *old = HeVAL(he);
-		HeVAL(he) = cell;
-		SvREFCNT_dec(old);
+	/*The first pass leaves every frame key in the view, so a larger view also
+	holds a key the block added. The second pass then starts it over, so that the
+	key does not appear in this row's view. The size is compared after the fill
+	because a block that adds one key and deletes another leaves it unchanged.*/
+	for (unsigned short int pass = 0; pass < 2; pass++) {
+		for (size_t k = 0; k < v->nkeys; k++) {
+			SV *cell;
+			if (v->col[k]) {
+				SV **cp = av_fetch(v->col[k], i, 0);
+				// &PL_sv_undef is read-only; aliasing it would make a write die
+				cell = (cp && *cp && *cp != &PL_sv_undef) ? SvREFCNT_inc_simple_NN(*cp) : newSV(0);
+			} else
+				cell = SvREFCNT_inc_simple_NN(v->val[k]);
+			HE *he = hv_fetch_ent(view, v->key[k], 1, v->hash[k]); //lvalue: re-creates a key the block deleted
+			SV *old = HeVAL(he);
+			HeVAL(he) = cell;
+			SvREFCNT_dec(old);
+		}
+		if ((size_t)HvUSEDKEYS(view) == v->nkeys)
+			break;
+		if (pass == 0)
+			hv_clear(view);
 	}
 }
 
@@ -14831,7 +14878,7 @@ static bool hoa_assign_loop(pTHX_ HV *in, SV *code, SV *name, size_t n,
 			v.hash[k] = HeHASH(he);
 			/*Each column and entry is held for the pass, so a block that replaces
 			$df->{col} or deletes it cannot free what the view is reading.*/
-			if (SvROK(val) && SvTYPE(SvRV(val)) == SVt_PVAV) {
+			if (SvROK(val) && SvTYPE(SvRV(val)) == SVt_PVAV && !SvOBJECT(SvRV(val))) {
 				v.col[k] = (AV *)SvREFCNT_inc_simple_NN(SvRV(val));
 				v.val[k] = NULL;
 			} else {
@@ -14856,28 +14903,50 @@ static bool hoa_assign_loop(pTHX_ HV *in, SV *code, SV *name, size_t n,
 	// The view lives for the pass; a reference the block kept keeps it alive after.
 	HV *view = newHV();
 	SAVEFREESV((SV *)view);
-	SAVE_DEFSV; //$_ is restored once, on the way out
+	/*A new context stack, so that a `next` or `last` in the block dies with
+	perl's "outside a loop block". Without it perl finds the loop around this
+	call and unwinds to it past this C frame, which crashed up to 0.3507.*/
+	PUSHSTACKi(PERLSI_UNKNOWN);
 	for (size_t i = 0; i < n; i++) {
 		SV *cell = NULL;
 		bool copied = 0;
 		if (target) {
 			SV **cp = av_fetch(target, (SSize_t)i, 0);
-			if (!cp || !*cp || !SvOK(*cp))
-				continue; //undef in -> undef out; the block never runs
+			if (!cp || !*cp)
+				continue; //a missing cell stays missing
 			cell = *cp;
+			if (SvGMAGICAL(cell)) {
+				/*A tied cell is undef or not by what FETCH returns, not by what
+				the SV held before. Held, since FETCH can empty the column.*/
+				SvREFCNT_inc_simple_void_NN(cell);
+				ENTER;
+				SAVEFREESV(cell);
+				mg_get(cell); //FETCH runs on a stack of its own, so SP stays good
+				const bool ok = cBOOL(SvOK(cell));
+				if (ok) SvREFCNT_inc_simple_void_NN(cell); //for the row's scope below
+				LEAVE;
+				if (!ok) continue;
+			} else {
+				if (!SvOK(cell)) continue; //undef in -> undef out; the block never runs
+				SvREFCNT_inc_simple_void_NN(cell);
+			}
 		}
-		hoa_view_fill(aTHX_ view, &v, (SSize_t)i);
 		ENTER;
 		SAVETMPS;
+		// Held for the call, so a block that empties the column cannot free $_.
+		if (cell) SAVEFREESV(cell);
+		hoa_view_fill(aTHX_ view, &v, (SSize_t)i);
 		SV *arg = sv_2mortal(newRV_inc((SV *)view)); //$_[0]; its own SV, so `$_ = ...` cannot reach it
 		if (target) {
-			// Held for the call, so a block that empties the column cannot free $_.
-			sv_2mortal(SvREFCNT_inc_simple_NN(cell));
 			if (SvREADONLY(cell)) {
 				cell = newSVsv(cell);
 				SAVEFREESV(cell);
 				copied = 1;
 			}
+			/*Each row restores $_, to the undef one assign() localized, and does so
+			before it frees the row's $_: freeing values can run a DESTROY, which
+			up to 0.3507 found $_ pointing at freed memory.*/
+			SAVE_DEFSV;
 			DEFSV_set(cell);
 		} else {
 			/*Freed by the scope rather than made mortal: a mortal carries SvTEMP,
@@ -14885,6 +14954,7 @@ static bool hoa_assign_loop(pTHX_ HV *in, SV *code, SV *name, size_t n,
 			which under `use warnings FATAL => 'all'` kills the caller.*/
 			SV *def = newRV_inc((SV *)view);
 			SAVEFREESV(def);
+			SAVE_DEFSV; //after SAVEFREESV, as above
 			DEFSV_set(def);
 		}
 		PUSHMARK(SP);
@@ -14919,6 +14989,7 @@ static bool hoa_assign_loop(pTHX_ HV *in, SV *code, SV *name, size_t n,
 		if (whole)
 			break;
 	}
+	POPSTACK;
 	FREETMPS;
 	LEAVE;
 	return whole;
@@ -16204,7 +16275,7 @@ static bool cf_pred(pTHX_ SV *cv_sv, AV *a_av, AV *b_av, SV *name_sv) {
 	if (b_av) XPUSHs(sv_2mortal(newRV_inc((SV*)b_av)));
 	XPUSHs(sv_2mortal(newSVsv(name_sv)));
 	PUTBACK;
-	count = call_sv(cv_sv, G_SCALAR);
+	count = call_user_sv(aTHX_ cv_sv, G_SCALAR);
 	SPAGAIN;
 	if (count > 0) {
 		SV *ret = POPs; // POPs has a side effect: pop exactly once,
@@ -16547,7 +16618,7 @@ static void S_emit_row(pTHX_ AV **rowp, bool use_cb, SV *callback, AV *data,
 		if (first_q)
 			XPUSHs(&PL_sv_yes);
 		PUTBACK;
-		call_sv(callback, G_DISCARD); //may die: nothing left to leak
+		call_user_sv(aTHX_ callback, G_DISCARD); //may die: nothing left to leak
 		FREETMPS;
 		LEAVE;
 	} else {
@@ -17786,7 +17857,7 @@ static void S_filter_row(pTHX_ csv_plan *p, AV **rowp){
 			XPUSHs(href);
 			PUTBACK;
 			{
-				const I32 n = call_sv(p->flt[k], G_SCALAR); //may die: everything is mortal or the plan's
+				const I32 n = call_user_sv(aTHX_ p->flt[k], G_SCALAR); //may die: everything is mortal or the plan's
 				SPAGAIN;
 				/*popped into a variable first: before 5.18 SvTRUE() is a macro
 				that reads its argument more than once, and SvTRUE(POPs) popped
@@ -19088,7 +19159,7 @@ static bool S_rowskip_ask(pTHX_ SV *cb, UV ix){ //cb not restrict: the sub it ca
 	XPUSHs(sv_2mortal(newSVuv(ix)));
 	PUTBACK;
 	{
-		const I32 n = call_sv(cb, G_SCALAR);
+		const I32 n = call_user_sv(aTHX_ cb, G_SCALAR);
 		SPAGAIN;
 		if (n >= 1) {
 			SV *const res = POPs; //popped first: before 5.18 SvTRUE() reads its argument more than once
@@ -19215,7 +19286,7 @@ releases it, and whatever cells it still holds, on the unwind.*/
 		PUSHMARK(SP);
 		XPUSHs(sv_2mortal(newRV_noinc((SV*)row)));
 		PUTBACK;
-		call_sv(w->callback, G_DISCARD); //may die: w->row is NULL, nothing leaks
+		call_user_sv(aTHX_ w->callback, G_DISCARD); //may die: w->row is NULL, nothing leaks
 		FREETMPS;
 		LEAVE;
 		w->row = newAV();
@@ -23768,7 +23839,7 @@ static int cs_code_cmp(pTHX_ void *vctx, size_t i, size_t j) {
 	PUSHMARK(SP);
  // sort comparators read $a/$b, not @_, so we push no arguments
 	PUTBACK;
-	count = call_sv((SV *)c->cv, G_SCALAR);
+	count = call_user_sv(aTHX_ (SV *)c->cv, G_SCALAR);
 	SPAGAIN;
 	if (count > 0) {
 		/*POPs has a side effect (sp--) and SvNV is a macro that may
@@ -23898,7 +23969,7 @@ static bool cs_row_touches_undef(pTHX_ cs_code_ctx *c, size_t i) {
 		SAVEFREESV(PL_warnhook);
 	}
 	PUSHMARK(SP);
-	int count = call_sv((SV *)c->cv, G_SCALAR | G_NOARGS | G_EVAL);
+	int count = call_user_sv(aTHX_ (SV *)c->cv, G_SCALAR | G_NOARGS | G_EVAL);
 	SPAGAIN;
 	/*A row the comparator cannot even compare with itself is unordered: `<=>`
 	answers undef when either side is NaN.  It goes last with the undef rows,
@@ -30864,11 +30935,14 @@ static void grid_label_index(pTHX_ grid *restrict G, size_t r, size_t i) {
 	G->labs[r].type = GT_NUMBER;
 }
 /*A header: column j's, or the label column's when j is ncol. A header is
-prepared as a cell is -- escaped and cut -- and painted as a hash key
-whatever it holds.*/
+escaped as a cell is, but never cut, since two long names cut alike could not
+be told apart, and is painted as a hash key whatever it holds.*/
 static void grid_head_sv(pTHX_ grid *restrict G, size_t j, SV *name) {
 	grid_cell *restrict h = j < G->ncol ? &G->heads[j] : &G->lab_head;
+	const size_t maxw = G->maxw;
+	G->maxw = 0; //0 = any width
 	(void)grid_cell_sv(aTHX_ G, h, name, NULL);
+	G->maxw = maxw;
 	h->type = GT_HASH;
 }
 /*The escape sequence that turns one color on, as a mortal SV, or NULL for
@@ -30886,6 +30960,7 @@ static SV *grid_sgr(pTHX_ SV *spec) { //no restrict: perl's
 		{ "bright_cyan", 96 }, { "bright_white", 97 },
 	};
 	if (!spec) return NULL;
+	SvGETMAGIC(spec); //a tied color, or one from a tied hash, has no value before this
 	spec = sv_fetched(aTHX_ spec);
 	if (!SvOK(spec)) return NULL;
 	STRLEN l;
@@ -30984,6 +31059,7 @@ static void grid_setup(pTHX_ grid *restrict G, const char *restrict fn, const gr
 		HV *env = get_hv("ENV", 0);
 		SV **c = env ? hv_fetchs(env, "COLUMNS", 0) : NULL;
 		size_t tw;
+		if (c) SvGETMAGIC(*c);
 		if (c && view_uint_arg(aTHX_ sv_fetched(aTHX_ *c), &tw, TRUE)) G->tw = tw;
 	}
 	if (a->colors && SvTRUE(a->colors)
@@ -30997,7 +31073,7 @@ static void grid_setup(pTHX_ grid *restrict G, const char *restrict fn, const gr
 		G->color = 0;
 		if (!quiet) {
 			IO *io = (a->to && SvOK(a->to)) ? sv_2io(a->to)
-			       : GvIO(gv_fetchpvs("STDOUT", GV_ADD, SVt_PVIO));
+			       : PL_defoutgv ? GvIO(PL_defoutgv) : NULL; //the selected handle, where grid_print() writes
 			G->color = io_is_tty(aTHX_ io);
 		}
 	} else G->color = cBOOL(SvTRUE(a->color));
@@ -31019,8 +31095,11 @@ static void grid_setup(pTHX_ grid *restrict G, const char *restrict fn, const gr
 		static const char *const dflt[GT_N] = { "bright_cyan", "magenta", "bright_white", "bright_red", "bright_blue", "bright_yellow" };
 		HV *over = (a->colors && SvTRUE(a->colors)) ? (HV *)SvRV(a->colors) : NULL;
 		for (unsigned short int t = 0; t < GT_N; t++) {
-			//a key that is there wins even when its value is undef, which is no color
-			SV **u = over ? hv_fetch(over, name[t], (I32)strlen(name[t]), 0) : NULL;
+			/*A key that is there wins even when its value is undef, which is no
+			color. exists is asked first: a tied hash hands out a value for any
+			key, and a restricted one croaks at a key it does not allow.*/
+			const I32 nl = (I32)strlen(name[t]);
+			SV **u = over && hv_exists(over, name[t], nl) ? hv_fetch(over, name[t], nl, 0) : NULL;
 			G->sgr[t] = grid_sgr(aTHX_ u ? *u : sv_2mortal(newSVpv(dflt[t], 0)));
 		}
 	}
@@ -31152,7 +31231,7 @@ static void grid_print(pTHX_ const char *restrict fn, SV *to, SV *str) {
 		XPUSHs(SvTIED_obj(MUTABLE_SV(io), mg));
 		XPUSHs(str);
 		PUTBACK;
-		call_method("PRINT", G_DISCARD);
+		call_user_sv(aTHX_ sv_2mortal(newSVpvs("PRINT")), G_DISCARD | G_METHOD); //call_method(), on its own stack
 		FREETMPS;
 		LEAVE;
 		return;
@@ -31199,7 +31278,7 @@ PERL_STATIC_INLINE SV *view_av_cell(pTHX_ AV *av, IV k) {
 }
 PERL_STATIC_INLINE SV *view_hv_cell(pTHX_ HV *hv, SV *key) {
 	if (!hv) return NULL;
-	HE *he = hv_fetch_ent(hv, key, 0, 0);
+	HE *he = wt_fetch(aTHX_ hv, key); //a restricted row that does not allow the key has no such cell
 	return he ? HeVAL(he) : NULL;
 }
 /*Two hash keys in the order sv_cmp() puts the strings in, which is the order
@@ -31751,8 +31830,8 @@ static SV *agc_reduce(pTHX_ short int code, SV *f, CV *const *xs, AV *cells, AV 
 		PUSHMARK(SP);
 		XPUSHs(sv_2mortal(newRV_inc((SV *)(code == AGC_CODEREF ? cells : def))));
 		PUTBACK;
-		const I32 got = call_sv(code == AGC_CODEREF ? f : (SV *)xs[code],
-		                        G_SCALAR | (trap ? G_EVAL : 0));
+		const I32 got = code == AGC_CODEREF ? call_user_sv(aTHX_ f, G_SCALAR)
+		              : call_sv((SV *)xs[code], G_SCALAR | (trap ? G_EVAL : 0));
 		SPAGAIN;
 		SV *r = NULL;
 		if (!trap || !SvTRUE(ERRSV)) r = newSVsv(got > 0 ? TOPs : &PL_sv_undef);
@@ -32598,9 +32677,11 @@ view(...)
 			if (ucols) {
 				for (SSize_t i = 0; i <= AvFILLp(ucols); i++) {
 					SV *c = AvARRAY(ucols)[i];
-					if (!SvOK(c) || !looks_like_number(c))
+					const NV at = SvOK(c) && looks_like_number(c) ? SvNV(c) : NV_NAN;
+					//a whole number an IV holds; -(NV)IV_MIN is IV_MAX + 1, which every NV holds exactly
+					if (!(at >= (NV)IV_MIN && at < -(NV)IV_MIN) || at != nv_floor(at))
 						usage_croak(aTHX_ "view", "'cols' must hold column indices for an AoA");
-					if (has_lc && SvNV(c) == (NV)lc) continue;
+					if (has_lc && at == (NV)lc) continue;
 					idx[ncol++] = SvIV(c);
 					av_push(cols, SvREFCNT_inc_simple_NN(c));
 				}
@@ -32697,12 +32778,14 @@ view(...)
 		} else if (vt == 2) {
 			kind = "HoH";
 			total = (UV)nkeys;
-			AV *rk = view_first_keys(aTHX_ hv, n < nkeys ? n : nkeys); //the rows shown, by key
-			show = (size_t)(AvFILLp(rk) + 1); //a tied hash may have given fewer keys than it counted
+			//the rows shown, by key, or the first when none is, to read the columns off
+			AV *rk = view_first_keys(aTHX_ hv, !n ? 1 : n < nkeys ? n : nkeys);
+			const size_t scan = (size_t)(AvFILLp(rk) + 1); //a tied hash may have given fewer keys than it counted
+			show = n ? scan : 0;
 			AV *cols = ucols;
-			if (!cols) { //every key of the shown rows, sorted
+			if (!cols) { //every key of the scanned rows, sorted
 				HV *seen = (HV *)sv_2mortal((SV *)newHV());
-				for (size_t r = 0; r < show; r++) {
+				for (size_t r = 0; r < scan; r++) {
 					ENTER; SAVETMPS;
 					HV *row = (HV *)view_container(aTHX_ view_hv_cell(aTHX_ hv, AvARRAY(rk)[r]), SVt_PVHV, "HASH");
 					if (row) view_keys_into(aTHX_ seen, row);
@@ -37010,7 +37093,7 @@ one.*/
 					PUSHMARK(SP);
 					XPUSHs(rv1); XPUSHs(rv2);
 					PUTBACK;
-					n = call_sv(cv_sv, G_SCALAR | G_EVAL);
+					n = call_user_sv(aTHX_ cv_sv, G_SCALAR | G_EVAL);
 					SPAGAIN;
 					if (SvTRUE(ERRSV)) {
 						STRLEN el;
@@ -50538,7 +50621,7 @@ OUTPUT:
 	PUSHMARK(SP);                                        \
 	XPUSHs(_ef_arg);                                     \
 	PUTBACK;                                             \
-	count = call_sv(sub_sv, G_SCALAR | G_EVAL);          \
+	count = call_user_sv(aTHX_ sub_sv, G_SCALAR | G_EVAL); \
 	SPAGAIN;                                             \
 	if (SvTRUE(ERRSV)) { FREETMPS; LEAVE; croak(NULL); } \
 	if (count > 0) {                                     \
@@ -51609,7 +51692,7 @@ _hoa_assign(df, name, code, n, cell_sv)
 			HE *he = hv_fetch_ent(in, name, 0, 0);
 			SV *t = he ? HeVAL(he) : NULL;
 			if (!t || !SvROK(t) || SvTYPE(SvRV(t)) != SVt_PVAV)
-				croak("_hoa_assign: map_cell target column '%" SVf "' must be an ARRAY ref", SVfARG(name));
+				croak("assign: map_cell target column '%" SVf "' is no longer an ARRAY ref", SVfARG(name)); //an earlier pair's block changed it
 			(void)hoa_assign_loop(aTHX_ in, code, name, (size_t)n, (AV *)SvRV(t), NULL);
 			XSRETURN_EMPTY;
 		}

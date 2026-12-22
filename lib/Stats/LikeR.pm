@@ -1714,6 +1714,7 @@ sub assign {
 	}
 	for (my $p = 0; $p < @_; $p += 2) {
 		my ($name, $spec) = @_[$p, $p + 1];
+		_usage_error($current_sub, 'a column name is undefined') unless defined $name;
 		my $sref = ref $spec;
 		if ($sref eq 'Stats::LikeR::map_cell') {
 			die "$current_sub: map_cell target column '$name' must already exist as an ARRAY ref\n"
@@ -1757,6 +1758,12 @@ sub assign {
 	# context for the price of one comparison: on 200000 rows it ran 7% behind
 	# the old scalar-context store, which hoisting `local $_` out of the row
 	# loop (8%) more than pays for.
+	#
+	# The block gets its own copies of the row reference and the row key. It is
+	# handed aliases, so up to 0.3507 one that edited $_[2] renamed the row for
+	# every later pair, whose values were lost, and one that assigned to $_[0]
+	# lost its own. Row 0's index is a variable for the same reason: a literal 0
+	# made `$_[1]++` die on that row alone.
 	my $too_many = sub {
 		my ($name, $got, $i) = @_;
 		die "$current_sub: '$name' returned $got values for row $i; a per-row coderef "
@@ -1774,7 +1781,9 @@ sub assign {
 					my $row = $is_hoh ? $df->{ $rk[$i] } : $df->[$i];
 					$_ = $row->{$name};
 					next unless defined $_;   # undef cells pass through untouched (undef in -> undef out)
-					$is_hoh ? $code->($row, $i, $rk[$i]) : $code->($row, $i);
+					my $arg = $row;
+					if ($is_hoh) { my $key = $rk[$i]; $code->($arg, $i, $key) }
+					else         { $code->($arg, $i) }
 					$row->{$name} = $_;
 				}
 				next;
@@ -1788,7 +1797,8 @@ sub assign {
 
 			my $row0 = $is_hoh ? $df->{ $rk[0] } : $df->[0];
 			$_ = $row0;
-			my @out = $is_hoh ? $spec->($row0, 0, $rk[0]) : $spec->($row0, 0);
+			my ($arg0, $i0, $key0) = ($row0, 0, $rk[0]);   # $key0: undef for an AoH
+			my @out = $is_hoh ? $spec->($arg0, $i0, $key0) : $spec->($arg0, $i0);
 			if (@out > 1) {                         # whole-column list (e.g. rank())
 				die "$current_sub: column '$name' produced " . @out . " values but data frame has $n rows"
 					unless @out == $n;
@@ -1801,15 +1811,17 @@ sub assign {
 			if ($is_hoh) {
 				for my $i (1 .. $n - 1) {
 					my $row = $df->{ $rk[$i] };
+					my ($arg, $key) = ($row, $rk[$i]);
 					$_ = $row;
-					my $got = (($row->{$name}) = $spec->($row, $i, $rk[$i]));
+					my $got = (($row->{$name}) = $spec->($arg, $i, $key));
 					$too_many->($name, $got, $i) if $got > 1;
 				}
 			} else {
 				for my $i (1 .. $n - 1) {
 					my $row = $df->[$i];
+					my $arg = $row;
 					$_ = $row;
-					my $got = (($row->{$name}) = $spec->($row, $i));
+					my $got = (($row->{$name}) = $spec->($arg, $i));
 					$too_many->($name, $got, $i) if $got > 1;
 				}
 			}
@@ -1863,41 +1875,32 @@ sub assign {
 		if ($sref eq 'Stats::LikeR::map_cell') {   # in-place per-cell edit; $_ = current cell
 			my $code = $spec->{code};
 			my $tgt  = $df->{$name};
-			# One row view, refilled per row, and only for the rows the block
-			# will actually see.
-			#
-			# Assembling it was the whole cost of the call: on a 64-column frame
-			# of 20000 rows, a target column that is entirely undef -- so the
-			# block never runs once -- still took 0.161s of the 0.165s a full
-			# pass took, every bit of it spent building views that were then
-			# thrown away unread, because the "is this cell undef" test sat after
-			# the build instead of before it.
-			#
-			# The key set is the same for every row, so the hash is refilled
-			# rather than reallocated. The block therefore sees one hash for the
-			# whole pass instead of a fresh one per row, which is the shape the
-			# other two frame layouts already have: the AoH and HoH branches above
-			# hand the block the row hash itself, not a copy of it.
-			my %view;
+			# The view is built only for the rows the block will see: on a
+			# 64-column frame whose target column is all undef, building it for
+			# every row was the whole cost of the call (0.161s of 0.165s).
+			# It is a fresh hash per row, so that a key the block adds is gone on
+			# the next one.
 			for my $i (0 .. $n - 1) {
 				$_ = $tgt->[$i];
 				next unless defined $_;   # undef cells pass through untouched (undef in -> undef out)
+				my %view;
 				@view{@$akeys} = map { $_->[$i] } @$acols;
 				@view{@$skeys} = @$svals;
-				$code->(\%view, $i);
+				my $at = $i;              # the block's own: $i says where to store
+				$code->(\%view, $at);
 				$tgt->[$i] = $_;
 			}
 			next;
 		}
 
-		# Unlike the map_cell view above, this one is a fresh hash every row:
-		# a plain coderef may keep the hash it is given (return it, push it
-		# somewhere), and a reused one would then change under it.
+		# A fresh hash every row here too: a plain coderef may keep the hash it
+		# is given (return it, push it somewhere).
 		my %v0;
 		@v0{@$akeys} = map { $_->[0] } @$acols;
 		@v0{@$skeys} = @$svals;
 		$_ = \%v0;
-		my @out = $spec->(\%v0, 0);
+		my $i0 = 0;                         # not a literal: the block may edit $_[1]
+		my @out = $spec->(\%v0, $i0);
 		if (@out > 1) {                     # whole-column list
 			die "$current_sub: column '$name' produced " . @out . " values but data frame has $n rows"
 				unless @out == $n;
@@ -1912,7 +1915,8 @@ sub assign {
 			@view{@$akeys} = map { $_->[$i] } @$acols;
 			@view{@$skeys} = @$svals;
 			$_ = \%view;
-			my $got = (($new[$i]) = $spec->(\%view, $i));
+			my $at = $i;                    # the block's own: $i says where to store
+			my $got = (($new[$i]) = $spec->(\%view, $at));
 			$too_many->($name, $got, $i) if $got > 1;
 		}
 		$df->{$name} = \@new;
@@ -8283,6 +8287,8 @@ Notes:
  assign($hoa, z => sub { $_->{x} *= 10; $_->{x} + 1 });   # x is now 10 times bigger too
 
   For a HoA, that one view is re-pointed at each row in turn. A key the block adds to it is gone on the next row and never reaches the frame; a key it deletes comes back, and the column stays. Writing to a cell past the end of a short column is dropped rather than growing the column. A block that I<keeps> C<$_> (pushes it somewhere, or returns it) keeps that one view, which shows whichever row was visited last. A tied HoA, or one with a tied column, is the exception: its view is a fresh hash of copies on every row.
+- B<Leave a block with C<return>, not C<next> or C<last>.> On a HoA, C<next> or C<last> outside a loop of the block's own dies with "Can't "next" outside a loop block".
+- B<The arguments are copies.> A block may change C<$_[0]>, C<$_[1]> or C<$_[2]> themselves, as C<$_[2] =~ s/^r//> does, without renaming or losing a row.
 - B<It modifies your data frame.> If you need to keep the original, pass a copy: C<assign(clone($df), ...)>.
 - Reusing a column name B<overwrites> that column.
 
@@ -19621,8 +19627,17 @@ labeled C<2> of an C<aoh> is C<< $aoh-E<gt>[2] >>.
 =item * Tabs, carriage returns, and newlines inside a cell are escaped (C<\t>, C<\r>,
 C<\n>) so one record always stays on one line.
 
-=item * A non-reference argument, or a hash whose values are plain scalars, dies with
-a clear message rather than producing garbled output.
+=item * A hash whose values are all plain scalars is shown as one row, C<# Hash: 1 row>,
+with a column for each key.
+
+=item * C<< n =E<gt> 0 >> shows no rows, and names the columns of the first one.
+
+=item * An C<aoa>'s C<cols> and C<row_names> are column indices, and C<cols> counts a
+negative one from the end of each row. A C<cols> entry that is not a whole
+number is an error.
+
+=item * A non-reference argument dies with a clear message rather than producing
+garbled output.
 
 =back
 
@@ -19633,7 +19648,9 @@ structure types, C<n> boundaries, alignment, the C<na> token, truncation,
 C<row_names>/C<cols> handling, control-character escaping, the C<return_only> and
 C<to> output paths, empty structures, and the error cases. C<view.size.t> covers
 the size, its format against pandas' own, and C<view.xs.t> the row order of a
-C<hoh>, the argument errors, and where the table is printed.
+C<hoh>, the argument errors, and where the table is printed. C<view.edges.t> covers
+what mutation testing found the others to miss: the limits of the widths, cuts
+and line breaks, the colors, locked rows, and C<< n =E<gt> 0 >>.
 
 =head2 vif
 

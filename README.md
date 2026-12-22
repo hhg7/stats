@@ -973,6 +973,8 @@ Notes:
         assign($hoa, z => sub { $_->{x} *= 10; $_->{x} + 1 });   # x is now 10 times bigger too
 
   For a HoA, that one view is re-pointed at each row in turn. A key the block adds to it is gone on the next row and never reaches the frame; a key it deletes comes back, and the column stays. Writing to a cell past the end of a short column is dropped rather than growing the column. A block that *keeps* `$_` (pushes it somewhere, or returns it) keeps that one view, which shows whichever row was visited last. A tied HoA, or one with a tied column, is the exception: its view is a fresh hash of copies on every row.
+- **Leave a block with `return`, not `next` or `last`.** On a HoA, `next` or `last` outside a loop of the block's own dies with "Can't "next" outside a loop block".
+- **The arguments are copies.** A block may change `$_[0]`, `$_[1]` or `$_[2]` themselves, as `$_[2] =~ s/^r//` does, without renaming or losing a row.
 - **It modifies your data frame.** If you need to keep the original, pass a copy: `assign(clone($df), ...)`.
 - Reusing a column name **overwrites** that column.
 
@@ -8821,8 +8823,14 @@ labeled `2` of an `aoh` is `$aoh->[2]`.
 * Empty input (`[]` or `{}`) prints a clean `0 rows x 0 cols` banner.
 * Tabs, carriage returns, and newlines inside a cell are escaped (`\t`, `\r`,
   `\n`) so one record always stays on one line.
-* A non-reference argument, or a hash whose values are plain scalars, dies with
-  a clear message rather than producing garbled output.
+* A hash whose values are all plain scalars is shown as one row, `# Hash: 1 row`,
+  with a column for each key.
+* `n => 0` shows no rows, and names the columns of the first one.
+* An `aoa`'s `cols` and `row_names` are column indices, and `cols` counts a
+  negative one from the end of each row. A `cols` entry that is not a whole
+  number is an error.
+* A non-reference argument dies with a clear message rather than producing
+  garbled output.
 
 ### Tests
 
@@ -8831,7 +8839,9 @@ structure types, `n` boundaries, alignment, the `na` token, truncation,
 `row_names`/`cols` handling, control-character escaping, the `return_only` and
 `to` output paths, empty structures, and the error cases. `view.size.t` covers
 the size, its format against pandas' own, and `view.xs.t` the row order of a
-`hoh`, the argument errors, and where the table is printed.
+`hoh`, the argument errors, and where the table is printed. `view.edges.t` covers
+what mutation testing found the others to miss: the limits of the widths, cuts
+and line breaks, the colors, locked rows, and `n => 0`.
 
 ## vif
 

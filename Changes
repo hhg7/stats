@@ -176,6 +176,17 @@ Revision history for Stats-LikeR
    between reads", as the overflow pass of mean() and sum() already did.
    A mutation run on sd(), var() and mode() found it.
 
+ [t_test() of pairs that are infinite on both sides]
+
+ - t_test($x, $y, paired => 1) died with "data are essentially constant"
+   when a pair was infinite with the same sign on both sides and every
+   other pair was equal, as in t_test([1, Inf, 2], [1, Inf, 2], paired =>
+   1). The difference Inf - Inf is NaN, which the search for the largest
+   difference passed over, so the differences were taken for zeros. The
+   statistic, p-value, interval, estimate and standard error are now NaN,
+   as in R 4.6.2 and as they already were when another pair differed. A
+   mutation run on t_test() found it.
+
  [value_counts() by position at the most negative integer]
 
  - value_counts(\@aoa, $i) and the row-oriented hash of arrays croak
@@ -186,6 +197,78 @@ Revision history for Stats-LikeR
    is known to be in range; a 32-bit perl with 64-bit integers narrowed it
    to a 32-bit SSize_t, so position 2**32 + 1 read position 1. A mutation
    run on value_counts() found it.
+
+ [view()]
+
+ - color => 'auto', the default, asks whether the handle the table is
+   printed to is a terminal. With no `to` it asked STDOUT, though the
+   table goes to the handle select() names, so a script run at a terminal
+   that had selected a file wrote color escapes into the file. summary()
+   prints through the same code and had the same fault.
+ - A row with locked keys (Hash::Util's lock_keys()) that does not have
+   every column shows undef there, as write_table() leaves the cell empty.
+   view() died with "Attempt to access disallowed key".
+ - n => 0 on a hash of hashes names and counts the columns of the first
+   row, as it does for the other shapes. The first line said "x 0 cols".
+ - A column's name is no longer cut to max_width. The documentation says
+   names never are, and they were not until view() learned to measure wide
+   characters. Two names alike in their first 77 characters were shown as
+   the same name.
+ - `cols` for an array of arrays refuses an entry that is not a whole
+   number. NaN was read as column 0, 1e30 and infinity as the last column
+   of each row, and 1.5 as column 1 under the name "1.5".
+ - A color in `colors` that is a tied scalar, or comes from a tied hash, was
+   never fetched, so it painted nothing, and a tied hash also hid the
+   default of every color it did not have. A `colors` hash with locked keys
+   died with "Attempt to access disallowed key". A tied $ENV{COLUMNS} was
+   ignored.
+ - The documentation said that a hash of plain scalars is an error; it is
+   shown as one row.
+ - A mutation-testing run found the tied values; reading view() for it
+   found the rest. t/view.edges.t has their tests, and the others that run
+   asked for.
+
+ [next and last out of a callback]
+
+ - `next`, `last` or `redo` in a sub given to filter(), csort(), agg(),
+   pivot_table(), cfilter(), col2col(), group_by() or read_table()
+   (filter and skiprows), outside any loop of its own, crashed perl or
+   left it with a corrupt stack: perl unwound to a loop of the caller's
+   past the C function running the sub. So did one in the PRINT of a tied
+   handle given to view() or summary(). Each sub now runs on a context
+   stack of its own, so perl dies with "Can't "next" outside a loop
+   block", as it does in a tied method. This adds about 20 ns to a call.
+   It was found in assign(), below.
+ - An object a filter() sub left in $_ was destroyed while $_ pointed at
+   freed memory. $_ is now the caller's again by then.
+
+ [assign(): next and last, edited arguments, and the row view]
+
+ - `next` or `last` in a block given to assign() on a hash of arrays,
+   outside any loop of its own, crashed perl: perl unwound to assign()'s
+   own loop past the C function running the block. It now dies with
+   perl's "Can't "next" outside a loop block".
+ - A block that edited $_[2], the row key of a hash of hashes, as
+   sub { $_[2] =~ s/^r//; $_[2] } does, edited assign()'s own list of
+   keys, and every later pair's values were lost without a message. One
+   that assigned to $_[0] lost its own values, one that changed $_[1] on
+   a tied frame stored them in the wrong rows, and one that changed $_[1]
+   on row 0 died. The arguments are now the block's own copies.
+ - On a hash of arrays, a key a block added to its row was still there on
+   the next row when the block also deleted one, and always under map_cell
+   on a tied frame. It is now gone on the next row, as documented.
+ - map_cell on a hash of arrays judged whether a tied cell is undef
+   without reading it, so it skipped a tied cell that had a value or ran
+   on one that had none.
+ - The row view showed the elements of a blessed array, one per row, where
+   the row count and a tied frame took it for a plain entry. The object
+   itself is now passed through.
+ - While a value a block left in the row was destroyed, $_ pointed at
+   freed memory, which a DESTROY method could read. $_ is undef there now.
+ - An undef column name died with perl's "uninitialized" warning, or, for
+   map_cell, after earlier pairs were applied. It is now refused by name
+   before anything is written.
+   Reading assign() for a mutation run, and the tests for it, found these.
 
  [-0.0 as a key on perl 5.10 and 5.12]
 
@@ -315,6 +398,27 @@ Revision history for Stats-LikeR
    each(). Of the 173 mutants the suite let through, the new file kills
    the 43 that change an answer; the other 130 change only speed or
    check the platform.
+ - Tests from a mutation run on t_test() (1294 C mutants):
+   t/t_test.edges.R.t covers a sample of zeros, a constant y, the
+   smallest samples allowed, data near the overflow and underflow
+   limits, both sides of the "essentially constant" bound, holes and NaN
+   in pairs, infinite values beside a constant sample and in pairs,
+   arguments that are tied scalars, arguments of the wrong type, and
+   that the copy of the data is freed. Its values are from R. Of the 170
+   mutants the suite let through, it kills 110; 57 of the other 60 change
+   nothing beyond rounding, and the last 3 led to the fix above.
+ - t/callback.next_last.t runs next, last, redo, a labeled next, a die, a
+   nested call and a sub that grows the argument stack through each of
+   the 24 calls that take a sub.
+ - Tests from a mutation run on assign() and map_cell (757 mutants of
+   the perl and the C, 682 of which compile): t/assign.edges.t runs one
+   set of cases on every frame shape, tied ones included, and covers the
+   fixes above, every message with the frame unchanged after it, missing,
+   read-only and tied cells, columns replaced or deleted by a block,
+   constant subs, frames with no rows or one, $_ after a block dies, and
+   that memory is freed. The older tests let 155 mutants through. 75 of
+   the 676 that compile in the fixed code are left; they change only
+   preallocation, when memory is freed, or checks that cannot fail.
 
 0.3507 2026-12-13 CST
 
