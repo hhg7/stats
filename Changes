@@ -2,6 +2,57 @@ Revision history for Stats-LikeR
 
 0.3508 2026-12-19 CST
 
+ [power_t_test(): wrong powers and roots]
+
+ - A tol looser than the default could return the end of the search
+   bracket as the root: power => 0.9999, delta => 0.5, tol => 1e-3 gave an
+   n of 1e7, where it is 259. The search took two short steps for
+   convergence. It now confirms the root by a change of sign within tol of
+   it, so tol bounds the root's relative error. The default tol had the
+   same fault for a power within about 1e-13 of 1. A tol that is negative
+   or not finite is refused.
+ - The power was wrong at fewer than 1/16 degrees of freedom (28% low at
+   n = 1.003); 0 for a tiny sig_level at few degrees of freedom (1e-20 at
+   1 df); and off by up to 6e-5 for delta / sd of 1e3 and more. Each now
+   agrees with mpmath to 1e-11. The last also reaches cohen_d()'s
+   confidence limits for a t statistic past 200.
+ - sig_level => 1 with a one-sided alternative gave a power of 0. It is 1.
+ - sig_level is solved for down to 1e-300. Below 1e-10 the call died with
+   "no 'sig_level' in (0, 1)": n => 100, delta => 2, power => 0.9 needs
+   3.1e-27.
+ - A one-sided power below sig_level is solved for: delta comes back on
+   the other side of 0, as in R, and an n is found for a delta that is
+   already there. A two-sided delta under 1e-7 sd, which an n of 1e16
+   needs, is found too.
+ - A power of exactly 0 or 1 has no n, delta, sd or sig_level, and now
+   always dies. power => 1 gave an n of 1e7. So does an n for a power below
+   what the smallest usable n gives, such as delta => 0, power => 0.01,
+   which gave 1.0024.
+ - A tied scalar or a capture variable such as $1 as n, delta, sd,
+   sig_level or power was read as undef, and the call died with "exactly
+   one of ... must be undef".
+ - Under alternative => 'less', error messages showed delta with its sign
+   changed.
+   A mutation analysis found these.
+
+ [fisher_test(): hash keys, tied values and very large odds ratios]
+
+ - The column keys of a hash table were handled as C strings. A key past
+   Latin-1 died with "Row ... is missing column key", and of two keys alike
+   up to a NUL the first was read twice, which gave a wrong p-value.
+ - A tied element holding a row was not FETCHed: the row it held before it
+   was tied was read, for a wrong p-value. A tied scalar holding the table
+   was refused as not a reference.
+ - A tied cell whose FETCH dropped the row being read could crash perl.
+ - An odds ratio past 4503599627370496 (1 / DBL_EPSILON), the largest R's
+   search covers, was searched for all the same, and the interval could be
+   nonsense: [1.50, 1] for [[2147483647, 1], [1, 2147483647]]. It is now
+   reported as 4503599627370496. R stops with an error.
+ - A table too large for memory, such as one row given 70000 times, ended
+   perl with "Out of memory". It now croaks, and a cell count past 2**32 no
+   longer wraps on a 32-bit perl.
+   A mutation analysis found these.
+
  [anova() of glm fits with a fixed dispersion]
 
  - anova($fit0, $fit1, dispersion => $phi) did not follow R's

@@ -12138,6 +12138,11 @@ C<workspace> makes R answer it: R 4.6.1 gives FEXACT error 501 at every
 workspace from 2e5 to 2e9, with C<hybrid> true or false, so C<fisher_test> has no
 C<workspace> option.
 
+An odds ratio is searched for up to 1 / C<.Machine$double.eps>
+(4503599627370496), as in R. An estimate or limit past that, such as those of
+C<[[2147483647, 1], [1, 2147483647]]>, is reported as 4503599627370496, where R
+stops with "f() values at end points not of opposite sign".
+
 =head2 friedman_test
 
 The Friedman rank-sum test, the non-parametric analog of a repeated-measures
@@ -15536,7 +15541,7 @@ omitting it entirely is how you ask for the power.
   <td><code>n</code></td>
   <td>Float</td>
   <td><code>undef</code></td>
-  <td>Number of observations (per group for two-sample, pairs for paired). Any positive number, as in R, which floors the degrees of freedom <code>(n - 1) * tsample</code> at 1e-7: below <code>n = 1.001</code> the critical value is infinite and the power is exactly 0.</td>
+  <td>Number of observations (per group for two-sample, pairs for paired). Any positive number, as in R, which floors the degrees of freedom <code>(n - 1) * tsample</code> at 1e-7: near <code>n = 1</code> (below 1.0022 at the defaults) the critical value is infinite and the power is exactly 0.</td>
 </tr>
 <tr>
   <td><code>delta</code></td>
@@ -15584,7 +15589,7 @@ omitting it entirely is how you ask for the power.
   <td><code>tol</code></td>
   <td>Float</td>
   <td><code>1e-12</code></td>
-  <td>Relative tolerance on the root when solving for <code>n</code>, <code>delta</code>, <code>sd</code> or <code>sig_level</code>.</td>
+  <td>Relative tolerance on the root when solving for <code>n</code>, <code>delta</code>, <code>sd</code> or <code>sig_level</code>: the root returned is within <code>tol</code> of the true one, relative. A finite number, 0 or more; 0 asks for the last bit.</td>
 </tr>
 </tbody>
 </table>
@@ -15611,37 +15616,31 @@ significant figures; C<power_t_test> matches high-precision
 C<scipy.optimize.brentq> roots to about C<1e-13> instead. Expect agreement with R
 to R's precision, not to this one.
 
-Over 1200 random cases spanning all five solved-for parameters, C<n> from 2 to
-5000, C<delta> from 0.01 to 5, C<sd> from 0.05 to 20 and C<sig_level> from 0.001 to
-0.2, 1078 of the 1080 that all three implementations answer land within C<1e-8>
-relative of the high-precision scipy value; R lands 379 of them there, and is
-past C<1e-3> on 56. Neither of the two remaining is a case where R does better:
-one solves a C<sig_level> of C<5.9e-10> to C<1.3e-5> relative (C<7.7e-15> absolute)
-where R returns its bracket endpoint and is 83% out, and the other is C<3.4e-8>
-where R is out by a factor of 300.
+R's own noncentral I<t>, C<pt(ncp = )>, is a normal approximation once the
+noncentrality C<sqrt(n / tsample) * delta / sd> is past 37.62, and jumps at small
+degrees of freedom, so the two differ there. For C<< delta =E<gt> 0.6, sd =E<gt> 1e-5,
+power =E<gt> 0.9 >> R gives an C<n> of 1.00428 and this gives 1.13071, which C<mpmath>
+confirms.
 
-The one place R is still ahead is B<df past about 1e7> -- 500,000 or more
-observations per group -- where it holds C<1e-14> against this C<1e-8>. What is
-left there is not the noncentral I<t> CDF, which is exact to C<3e-16> in that range,
-but the critical value: C<qt_tail> inverts C<incbeta> at C<x = 1 - 5e-8> with
-C<a = 4e7>, right at the edge of where its continued fraction converges. That
-routine is shared with C<t_test>, C<cor_test>, C<var_test> and the rest, so it is
-left alone here rather than retuned for this one caller. The drift is C<1.3e-11>
-at C<n = 1e6>, C<1.0e-8> at C<4e7> and C<1.5e-7> at C<1e8>.
+Past 4e5 degrees of freedom the power comes from the same asymptotic formula as
+R's, and agrees with it to about C<1e-14> up to C<n = 1e10>.
 
 =head3 Errors
 
 Dies on: an odd trailing argument list; an unknown argument; anything other than
 exactly one of C<n>, C<delta>, C<sd>, C<power> and C<sig_level> left C<undef>; a
-C<sig_level> or C<power> outside C<[0, 1]>; an C<n> below 2 (there is no variance to
-estimate below two observations); a negative C<sd>; an unrecognised C<type> or
+C<sig_level> or C<power> outside C<[0, 1]>; an C<n> that is not positive; a negative
+C<sd>; a C<tol> that is negative or not finite; an unrecognised C<type> or
 C<alternative>; solving for C<sd> when C<delta> is 0, or for C<delta> when C<sd> is
 not positive; and a target that the requested parameter cannot reach at all --
-for instance a C<power> below C<sig_level / tside>, which no C<sd> attains, or one
-that would need a C<sig_level> above 1. R answers those last cases with a bracket
-endpoint (a C<sig.level> of 1.07, an C<n> of 1.4) or with C<uniroot>'s own "no sign
-change found"; C<power_t_test> names the range it searched and the target it could
-not reach.
+for instance a C<power> of exactly 0 or 1, a C<power> below C<sig_level / tside>,
+which no C<sd> attains, or one that would need a C<sig_level> above 1 or below
+1e-300. R answers those last cases with a bracket endpoint (a C<sig.level> of
+1.07, an C<n> of 1e7) or with C<uniroot>'s own "no sign change found";
+C<power_t_test> names the range it searched and the target it could not reach.
+
+A one-sided C<power> below C<sig_level> is reachable: it belongs to a C<delta> on
+the other side of 0, which is what comes back, as in R.
 
 =head2 pnorm
 

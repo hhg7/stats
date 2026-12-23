@@ -3744,6 +3744,11 @@ answer these either. R's PR#4688 table (4x3, N = 16442) is refused here as R ref
 workspace from 2e5 to 2e9, with `hybrid` true or false, so `fisher_test` has no
 `workspace` option.
 
+An odds ratio is searched for up to 1 / `.Machine$double.eps`
+(4503599627370496), as in R. An estimate or limit past that, such as those of
+`[[2147483647, 1], [1, 2147483647]]`, is reported as 4503599627370496, where R
+stops with "f() values at end points not of opposite sign".
+
 ## friedman_test
 
 The Friedman rank-sum test, the non-parametric analog of a repeated-measures
@@ -6032,7 +6037,7 @@ omitting it entirely is how you ask for the power.
 
 | Parameter | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
-| `n` | Float | `undef` | Number of observations (per group for two-sample, pairs for paired). Any positive number, as in R, which floors the degrees of freedom `(n - 1) * tsample` at 1e-7: below `n = 1.001` the critical value is infinite and the power is exactly 0. |
+| `n` | Float | `undef` | Number of observations (per group for two-sample, pairs for paired). Any positive number, as in R, which floors the degrees of freedom `(n - 1) * tsample` at 1e-7: near `n = 1` (below 1.0022 at the defaults) the critical value is infinite and the power is exactly 0. |
 | `delta` | Float | `undef` | True difference in means. Used as `abs(delta)` when the test is two-sided. |
 | `sd` | Float | 1.0 | Standard deviation. |
 | `sig_level` | Float | 0.05 | Significance level (Type I error probability), in `[0, 1]`. R's dotted `sig.level` is refused as an unknown argument. |
@@ -6040,7 +6045,7 @@ omitting it entirely is how you ask for the power.
 | `type` | String | `"two.sample"` | Type of t-test: `"two.sample"`, `"one.sample"`, or `"paired"`. |
 | `alternative` | String | `"two.sided"` | `"two.sided"`, `"one.sided"`, `"greater"`, or `"less"`. `"one.sided"` is R's one-sided test, against H1: delta > 0, and `"greater"` is the same test. `"less"` is against H1: delta < 0, so its power at `delta` is `"greater"`'s at `-delta`, and a `delta` solved for under `"less"` comes back negative. R's `power.t.test` has only `"two.sided"` and `"one.sided"`. |
 | `strict` | Boolean | 0 (False) | Use strict interpretation of two-sided power calculations. |
-| `tol` | Float | `1e-12` | Relative tolerance on the root when solving for `n`, `delta`, `sd` or `sig_level`. |
+| `tol` | Float | `1e-12` | Relative tolerance on the root when solving for `n`, `delta`, `sd` or `sig_level`: the root returned is within `tol` of the true one, relative. A finite number, 0 or more; 0 asks for the last bit. |
 
 The result is a hashref carrying `n`, `delta`, `sd`, `sig_level`, `power`,
 `alternative`, `method`, and -- for `two.sample` and `paired` -- `note`, the
@@ -6060,37 +6065,31 @@ significant figures; `power_t_test` matches high-precision
 `scipy.optimize.brentq` roots to about `1e-13` instead. Expect agreement with R
 to R's precision, not to this one.
 
-Over 1200 random cases spanning all five solved-for parameters, `n` from 2 to
-5000, `delta` from 0.01 to 5, `sd` from 0.05 to 20 and `sig_level` from 0.001 to
-0.2, 1078 of the 1080 that all three implementations answer land within `1e-8`
-relative of the high-precision scipy value; R lands 379 of them there, and is
-past `1e-3` on 56. Neither of the two remaining is a case where R does better:
-one solves a `sig_level` of `5.9e-10` to `1.3e-5` relative (`7.7e-15` absolute)
-where R returns its bracket endpoint and is 83% out, and the other is `3.4e-8`
-where R is out by a factor of 300.
+R's own noncentral *t*, `pt(ncp = )`, is a normal approximation once the
+noncentrality `sqrt(n / tsample) * delta / sd` is past 37.62, and jumps at small
+degrees of freedom, so the two differ there. For `delta => 0.6, sd => 1e-5,
+power => 0.9` R gives an `n` of 1.00428 and this gives 1.13071, which `mpmath`
+confirms.
 
-The one place R is still ahead is **df past about 1e7** -- 500,000 or more
-observations per group -- where it holds `1e-14` against this `1e-8`. What is
-left there is not the noncentral *t* CDF, which is exact to `3e-16` in that range,
-but the critical value: `qt_tail` inverts `incbeta` at `x = 1 - 5e-8` with
-`a = 4e7`, right at the edge of where its continued fraction converges. That
-routine is shared with `t_test`, `cor_test`, `var_test` and the rest, so it is
-left alone here rather than retuned for this one caller. The drift is `1.3e-11`
-at `n = 1e6`, `1.0e-8` at `4e7` and `1.5e-7` at `1e8`.
+Past 4e5 degrees of freedom the power comes from the same asymptotic formula as
+R's, and agrees with it to about `1e-14` up to `n = 1e10`.
 
 ### Errors
 
 Dies on: an odd trailing argument list; an unknown argument; anything other than
 exactly one of `n`, `delta`, `sd`, `power` and `sig_level` left `undef`; a
-`sig_level` or `power` outside `[0, 1]`; an `n` below 2 (there is no variance to
-estimate below two observations); a negative `sd`; an unrecognised `type` or
+`sig_level` or `power` outside `[0, 1]`; an `n` that is not positive; a negative
+`sd`; a `tol` that is negative or not finite; an unrecognised `type` or
 `alternative`; solving for `sd` when `delta` is 0, or for `delta` when `sd` is
 not positive; and a target that the requested parameter cannot reach at all --
-for instance a `power` below `sig_level / tside`, which no `sd` attains, or one
-that would need a `sig_level` above 1. R answers those last cases with a bracket
-endpoint (a `sig.level` of 1.07, an `n` of 1.4) or with `uniroot`'s own "no sign
-change found"; `power_t_test` names the range it searched and the target it could
-not reach.
+for instance a `power` of exactly 0 or 1, a `power` below `sig_level / tside`,
+which no `sd` attains, or one that would need a `sig_level` above 1 or below
+1e-300. R answers those last cases with a bracket endpoint (a `sig.level` of
+1.07, an `n` of 1e7) or with `uniroot`'s own "no sign change found";
+`power_t_test` names the range it searched and the target it could not reach.
+
+A one-sided `power` below `sig_level` is reachable: it belongs to a `delta` on
+the other side of 0, which is what comes back, as in R.
 
 ## pnorm
 

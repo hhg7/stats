@@ -2130,6 +2130,12 @@ counterpart there, R using one series throughout.*/
 #define PNT_LARGE_DF 1.0e3
 #define PNT_NORMAL_DF 4.0e5
 
+/*The noncentral t tail for |ncp| past this is taken over Z instead of W: see
+pnt_large_ncp().*/
+#define PNT_LARGE_NCP 200.0
+static NV igamc(NV a, NV x); //these two are defined with pgamma_raw(), below
+static NV igam(NV a, NV x);
+
 /*Integer power by squaring, for the w = z^m substitution below: m is a small
 integer, and pow() would neither be exact at z^4 nor as quick.*/
 static NV pow_uint(NV base, unsigned e) {
@@ -2158,6 +2164,82 @@ static NV chi_log_peak(NV half_df) {
 		 - 1.0 / (12.0 * x) + 1.0 / (360.0 * x * x * x);
 }
 
+/*The noncentral t tail for t > 0 and ncp > PNT_LARGE_NCP, conditioning on Z:
+
+  P(T > t) = E[ P(W < (ncp + Z) / t) ],   W = sqrt(chi2_df / df)
+
+exact_pnt()'s quadrature runs over W, where Phi(ncp - t w) is a step of
+relative width 1/ncp. At ncp = 1e3 its grid put about one point on that step
+and the power was 3e-9 off mpmath, at 1e6 it was 6e-5 off. The same integral
+over Z has a smooth integrand, whose width in Z is t times W's standard
+deviation: at least 0.17 here, at df = PNT_NORMAL_DF.
+
+The trapezoid rule converges geometrically on such an integrand: steps of 0.1
+leave about exp(-(2 pi 0.17 / 0.1)^2 / 2) = 1e-25. Z stops at +/- 13, past
+which a normal holds 1e-38. ncp + Z is always positive.
+
+The lower incomplete gamma is x^h / Gamma(h + 1) once x is under NV_EPSILON,
+to a relative error of x. That form is taken in logs, because x is the square
+of (ncp + Z) / t and underflows while x^h, with h near 0, does not.*/
+static NV pnt_large_ncp(NV t, NV df, NV ncp, bool upper) {
+	const NV h = df / 2.0, step = 0.1;
+	const NV log_c = -nv_lgamma(h + 1.0);
+	NV sum = 0.0, wsum = 0.0;
+	for (short int i = -130; i <= 130; i++) {
+		const NV z = i * step;
+		const NV w = (ncp + z) / t, x = h * w * w;
+		const NV phi = nv_exp(-0.5 * z * z);
+		NV p;
+		if (x < NV_EPSILON) {
+			p = nv_exp(h * (nv_log(h) + 2.0 * (nv_log(ncp + z) - nv_log(t))) + log_c);
+			if (!upper) p = 1.0 - p;
+		} else if (nv_isinf(x)) p = upper ? 1.0 : 0.0; //an infinite delta, or an sd of 0
+		else p = upper ? igam(h, x) : igamc(h, x);
+		sum += phi * p;
+		wsum += phi; //sqrt(2 pi) / step, to rounding
+	}
+	return sum / wsum;
+}
+
+/*The noncentral t tail for a W far below its mode, or a df near 0, integrated
+over u = log(w).
+
+Two cases need it. A df under 1/16 spreads W over hundreds of powers of e, and
+the w = z^m grid in exact_pnt() cannot follow: with its m capped at 64 it left
+the power at df = 0.006 28% low. A critical value in the billions, from a
+sig_level of 1e-10 or less at a small df, puts everything that counts at
+w < 1e-9, inside that grid's first steps: at df = 1 and sig_level = 1e-20 it
+returned 0.
+
+Below w = NV_EPSILON / |t| the normal factor is Phi(-+ncp) to rounding, so the
+mass there is taken in closed form, (df/2)^(df/2) w^df / Gamma(df/2 + 1). Above
+it the integrand is smooth in u. Where Phi falls as w rises it is 0 from
+|t| w = |ncp| + 40 on (PNORM_LOWER_ZERO), so the range is some 44 powers of e
+and gets about 680 steps for each.*/
+static NV pnt_log_w(NV t, NV df, NV ncp, bool upper) {
+	const unsigned n_steps = 30000; //even, for Simpson
+	const NV h = df / 2.0, at = nv_fabs(t);
+	const NV log_t = at > 0.0 ? nv_log(at) : 0.0; //unread at t = 0, where t w is 0
+	const NV sign = t > 0.0 ? 1.0 : (t < 0.0 ? -1.0 : 0.0);
+	const NV a = nv_log(NV_EPSILON) - (log_t > 0.0 ? log_t : 0.0);
+	NV b = 0.5 * nv_log(120.0 / df); //exact_pnt()'s w_max at a df under 6; past that the cut below is always nearer
+	if (upper ? t > 0.0 : t < 0.0) {
+		const NV cut = nv_log(nv_fabs(ncp) + 40.0) - log_t;
+		if (cut < b) b = cut;
+	}
+	const NV log_peak = h * nv_log(h) - nv_lgamma(h + 1.0); //log of the closed form at w = 1
+	const NV step = (b - a) / (NV)n_steps;
+	NV integral = 0.0;
+	for (unsigned i = 0; i <= n_steps; i++) {
+		const NV u = a + i * step;
+		const NV tw = sign * nv_exp(u + log_t); //not t * w: w underflows where t is near NV_MAX
+		const NV log_M = log_peak + df * u - h * nv_exp(2.0 * u);
+		const NV weight = (i == 0 || i == n_steps) ? 1.0 : ((i % 2) ? 4.0 : 2.0);
+		integral += weight * approx_pnorm(upper ? ncp - tw : tw - ncp) * nv_exp(log_M);
+	}
+	return approx_pnorm(upper ? ncp : -ncp) * nv_exp(log_peak + df * a) + integral * df * (step / 3.0);
+}
+
 /*`upper` picks which tail comes back: the lower CDF P(T <= t), or the upper
 tail P(T > t) obtained by integrating Phi(ncp - t*w) instead of
 Phi(t*w - ncp), the two differing by 1 - Phi(z) = Phi(-z) under an integral
@@ -2167,6 +2249,10 @@ delta => 0.4088, sd => 0.9733, sig_level => 0.001) has a power of 1.03e-3, and
 subtracting a lower tail of 0.99897 from 1 left only four good digits of it.*/
 static NV exact_pnt(NV t, NV df, NV ncp, bool upper) {
 	if (df <= 0.0) return 0.0;
+	if (df <= PNT_NORMAL_DF && nv_fabs(ncp) > PNT_LARGE_NCP) {
+		if (t > 0.0 && ncp > 0.0) return pnt_large_ncp(t, df, ncp, upper);
+		if (t < 0.0 && ncp < 0.0) return pnt_large_ncp(-t, df, -ncp, !upper); //-T has noncentrality -ncp
+	}
 	const unsigned n_steps = 30000; //even, for Simpson
 	NV integral = 0.0;
 	const NV half_df = df / 2.0;
@@ -2222,8 +2308,8 @@ df stayed at machine precision because there the factor is a polynomial.
 
 Substituting w = z^m turns the measure into z^(m*df - 1) dz, so choosing m
 with m*df - 1 >= 3 leaves the first three derivatives bounded and Simpson
-gets what it needs. m = 4 covers every df >= 1; below that it has to grow,
-and is capped because z^m must stay computable. The substitution also
+gets what it needs. m = 4 covers every df >= 1; below that it grows, to 64 at
+df = 1/16, where pnt_log_w() takes over. The substitution also
 clusters the steps towards w = 0 exactly where the old grid was thinnest,
 and puts the origin's contribution at z^(m*df - 1) = 0, which is why no
 separate endpoint term is needed here.
@@ -2231,9 +2317,16 @@ separate endpoint term is needed here.
 The upper limit only has to reach past the density: sqrt(120/df) puts
 exp(-df w^2 / 2) below e^-60 for a mode near zero, and 1 + 12/sqrt(2 df)
 covers twelve standard deviations once the mode has settled near w = 1.
-Whichever is larger serves both shapes.*/
-	const unsigned m = (df >= 1.0) ? 4u
-		: (unsigned)(nv_ceil(4.0 / df) > 64.0 ? 64.0 : nv_ceil(4.0 / df));
+Whichever is larger serves both shapes.
+
+pnt_log_w() takes a df under 1/16 and a critical value
+so large that the tail is settled at w < 0.01. By df = 16 the w^(df-1) factor
+keeps the mass away from w = 0 whatever the critical value: at sig_level =
+1e-100 this grid is within 3e-14 at df = 10 and 30.*/
+	if (df < 0.0625 || (df <= 16.0 && (upper ? t > 0.0 : t < 0.0)
+			&& nv_fabs(ncp) + 40.0 < 0.01 * nv_fabs(t)))
+		return pnt_log_w(t, df, ncp, upper);
+	const unsigned m = (df >= 1.0) ? 4u : (unsigned)nv_ceil(4.0 / df);
 	const NV log_coef = nv_log(2.0) + half_df * nv_log(half_df) - nv_lgamma(half_df);
 	const NV w_max = nv_fmax(nv_sqrt(120.0 / df), 1.0 + 12.0 / nv_sqrt(2.0 * df));
 	const NV z_step = nv_pow(w_max, 1.0 / (NV)m) / (NV)n_steps;
@@ -2839,7 +2932,11 @@ static NV ft_pnhyper(ft_support *restrict S, int64_t q, NV ncp, bool upper) {
 	return s;
 }
 
-//R's src/library/stats/src/zeroin.c (Brent-Dekker)
+/*R's src/library/stats/src/zeroin.c (Brent-Dekker)
+
+uniroot() refuses a bracket whose ends have the same sign; zeroin() itself does
+not look.  The bracket is not checked here either: ft_inv_root() does it for
+the brackets that can fail.*/
 typedef NV (*ft_fn)(NV t, void *ctx);
 static NV ft_zeroin(NV ax, NV bx, ft_fn f, void *ctx, NV tol, int maxit) {
 	NV a = ax, b = bx, fa = f(a, ctx), fb = f(b, ctx), c = a, fc = fa;
@@ -2883,6 +2980,21 @@ static NV ft_rootf(NV t, void *ctx) {
 	}
 }
 
+/*1/t for the root t of ft_rootf() on [FT_EPS, 1]: an odds ratio of 1 or more.
+
+f(1) is not 0 and its sign is known (pos1), so a root needs f(FT_EPS) on the
+other side of 0.  Where it is not, the odds ratio is past 1/FT_EPS, the
+largest this bracket can name, and 1/FT_EPS is the answer, as it is for an
+odds ratio just under it.  R's uniroot() stops there instead ("f() values at
+end points not of opposite sign").  Up to 0.3507 the root-finder ran on
+without a root: [[2147483647, 1], [1, 2147483647]] had the interval
+[1.50, 1].*/
+static NV ft_inv_root(ft_rc *r, bool pos1) { // no restrict: ft_zeroin() passes r on as a void *
+	const NV f0 = ft_rootf(FT_EPS, r);
+	if (pos1 ? f0 > 0 : f0 < 0) return 1.0 / FT_EPS;
+	return 1.0 / ft_zeroin(FT_EPS, 1, ft_rootf, r, FT_TOL, 1000);
+}
+
 static NV exact_p_value(int64_t a, int64_t b, int64_t c, int64_t d, const char *alt) {
 	ft_support S;
 	if (!ft_init(&S, a, b, c, d)) return 1.0;
@@ -2916,7 +3028,7 @@ static void calculate_exact_stats(int64_t a, int64_t b, int64_t c, int64_t d, NV
 		NV mu = ft_mnhyper(&S, 1.0);
 		ft_rc r = { &S, (NV)x, 0 };
 		if      (mu > x) { r.mode = 0; est = ft_zeroin(0, 1, ft_rootf, &r, FT_TOL, 1000); }
-		else if (mu < x) { r.mode = 1; est = 1.0 / ft_zeroin(FT_EPS, 1, ft_rootf, &r, FT_TOL, 1000); }
+		else if (mu < x) { r.mode = 1; est = ft_inv_root(&r, FALSE); }
 		else             est = 1.0;
 	}
 	*orp = est;
@@ -2927,13 +3039,13 @@ static void calculate_exact_stats(int64_t a, int64_t b, int64_t c, int64_t d, NV
 		if (x == lo) { dst = 0.0; } else {                                               \
 			NV p = ft_pnhyper(&S, x, 1.0, 1);                                     \
 			if (p > (alpha))      { r.mode = 4; r.target = (alpha); dst = ft_zeroin(0, 1, ft_rootf, &r, FT_TOL, 1000); } \
-			else if (p < (alpha)) { r.mode = 5; r.target = (alpha); dst = 1.0 / ft_zeroin(FT_EPS, 1, ft_rootf, &r, FT_TOL, 1000); } \
+			else if (p < (alpha)) { r.mode = 5; r.target = (alpha); dst = ft_inv_root(&r, FALSE); } \
 			else dst = 1.0; } } while (0)
 	#define FT_NCP_U(alpha, dst) do {                                                    \
 		if (x == hi) { dst = NV_INF; } else {                                          \
 			NV p = ft_pnhyper(&S, x, 1.0, 0);                                     \
 			if (p < (alpha))      { r.mode = 2; r.target = (alpha); dst = ft_zeroin(0, 1, ft_rootf, &r, FT_TOL, 1000); } \
-			else if (p > (alpha)) { r.mode = 3; r.target = (alpha); dst = 1.0 / ft_zeroin(FT_EPS, 1, ft_rootf, &r, FT_TOL, 1000); } \
+			else if (p > (alpha)) { r.mode = 3; r.target = (alpha); dst = ft_inv_root(&r, TRUE); } \
 			else dst = 1.0; } } while (0)
 
 	if      (!strcmp(alt, "less"))    { clo = 0.0;            FT_NCP_U(1 - conf, chi); }
@@ -3431,13 +3543,13 @@ static void ft_net_place(ft_net *restrict N, size_t i, int64_t rem) {
 
 /*Returns the two-sided exact p-value, or -1.0 if the network outgrew
 FT_NET_WORK_CAP or FT_NET_PAST_CAP (the caller turns that into a croak).*/
-static NV fisher_rxc_pvalue(pTHX_ const int64_t *restrict cells, unsigned nrow, unsigned ncol) {
+static NV fisher_rxc_pvalue(pTHX_ const int64_t *restrict cells, size_t nrow, size_t ncol) {
 	int64_t *restrict rs = NULL, *restrict cs = NULL;
 	Newxz(rs, nrow, int64_t);
 	Newxz(cs, ncol, int64_t);
 	int64_t tot = 0;
-	for (unsigned i = 0; i < nrow; i++)
-		for (unsigned j = 0; j < ncol; j++) {
+	for (size_t i = 0; i < nrow; i++)
+		for (size_t j = 0; j < ncol; j++) {
 			int64_t v = cells[i * ncol + j];
 			rs[i] += v; cs[j] += v; tot += v;
 		}
@@ -3461,7 +3573,7 @@ static NV fisher_rxc_pvalue(pTHX_ const int64_t *restrict cells, unsigned nrow, 
 	for (size_t s = N.c; s-- > 0; ) sumlc[s] = sumlc[s + 1] + FT_LF(&N, N.C[s]);
 	N.sumlc = sumlc;
 	NV obs = sumlc[0]; //the observed table's path sum
-	for (size_t i = 0; i < (size_t)nrow * ncol; i++) obs -= FT_LF(&N, cells[i]);
+	for (size_t i = 0; i < nrow * ncol; i++) obs -= FT_LF(&N, cells[i]);
 	N.T = obs + FT_NET_TOL;
 	/*The constant that turns a path sum into log P.  It goes into each
 	exp() rather than onto T, so that T and the path sums stay on the scale
@@ -3574,12 +3686,6 @@ static void jd_store(pTHX_ HV *dst, SV *key, SV *val) {
 	if (he) SvREFCNT_inc_simple_void_NN(copy);
 }
 
-// qsort comparator: order (key,value) pairs by their string key
-typedef struct { const char *k; SV *v; } ft_kv;
-static int ft_kv_cmp(const void *a, const void *b) {
-	return strcmp(((const ft_kv *)a)->k, ((const ft_kv *)b)->k);
-}
-
 /*fisher_test's cells, read as fisher.test() reads 'x' (R 4.6.1
 src/library/stats/R/fisher.test.R): any entry that is negative, NaN or
 infinite is an error, a non-integer is rounded to the nearest integer (half to
@@ -3598,7 +3704,7 @@ typedef struct {
 static int64_t ft_cell(pTHX_ SV *sv, const char *what, ft_round_t *restrict rd) { // sv: no restrict, perl-managed
 	if (sv) SvGETMAGIC(sv); //once: a tied cell is a placeholder until fetched, and SvNV() would FETCH again
 	if (!sv || !SvOK(sv)) croak("fisher_test: %s is undef", what);
-	if (!looks_like_number(sv)) croak("fisher_test: %s is not a number", what);
+	if (!sv_lln_nomg(aTHX_ sv)) croak("fisher_test: %s is not a number", what);
 	NV v = SvNV_nomg(sv);
 	if (nv_isnan(v) || v < 0.0)
 		croak("fisher_test: all entries of 'x' must be nonnegative and finite (%s)", what);
@@ -4005,6 +4111,49 @@ static size_t hv_nkeys(pTHX_ HV *hv) {
 	hv_iterinit(hv);
 	while (hv_iternext(hv)) n++;
 	return n;
+}
+/*fisher_test's row and column order: copies of the keys of hv, sorted as perl's
+sort() orders them, in a mortal array.
+
+SVs and not C strings, so that a key keeps its length and its UTF-8 flag.  Up
+to 0.3507 they were char pointers: a column key past Latin-1 was looked up as
+its bytes and reported missing, and of two keys alike up to a NUL ("x" and
+"x\0a") the first was read twice.*/
+static AV *ft_sorted_keys(pTHX_ HV *hv) { // no restrict: perl-managed
+	AV *keys = (AV *)sv_2mortal((SV *)newAV());
+	ITER_KEEP_BEGIN(hv);
+	hv_iterinit(hv);
+	for (HE *e; (e = hv_iternext(hv)) != NULL; ) av_push(keys, newSVsv(hv_iterkeysv(e)));
+	ITER_KEEP_END;
+	if (AvFILLp(keys) > 0) sortsv(AvARRAY(keys), (size_t)AvFILLp(keys) + 1, Perl_sv_cmp);
+	return keys;
+}
+
+/*One row of fisher_test's table: what the element sv refers to, if it is a
+container of type want, or NULL.  A tied element is FETCHed first, once, into a
+copy: up to 0.3507 it was not, and the row read was the one the element held
+before it was tied.
+
+The row is held by a mortal reference, because a tied cell's FETCH can drop the
+caller's only one while the row is being read; that was a segfault.*/
+static SV *ft_row(pTHX_ SV *sv, svtype want) { // no restrict: perl-managed
+	if (sv && SvGMAGICAL(sv)) {
+		SV *copy = sv_newmortal(); //mortal before the FETCH runs (see group_by_label())
+		sv_setsv(copy, sv);
+		sv = copy;
+	}
+	if (!sv || !SvROK(sv) || SvTYPE(SvRV(sv)) != want) return NULL;
+	return sv_2mortal(SvREFCNT_inc_simple_NN(SvRV(sv)));
+}
+
+/*Room for nrow x ncol cells, freed with the mortals, so a croak on a bad cell
+leaks nothing.  The rows may be one array many times over, so the product can be
+far more than the input holds: ft_mem() croaks where Newx() would end the
+process, and the division keeps the product from wrapping a 32-bit size_t.*/
+static int64_t *ft_cells(size_t nrow, size_t ncol) {
+	if (nrow > SIZE_MAX / ncol)
+		croak("fisher_test: a %" UVuf "x%" UVuf " table is too large", (UV)nrow, (UV)ncol);
+	return (int64_t *)ft_mem(nrow * ncol, sizeof(int64_t));
 }
 /*A plain, mortal copy of a tied hash or array c: each value copied by
 newSVsv(), which runs its FETCH once. A blessed container's copy keeps the
@@ -14029,7 +14178,8 @@ static NV p_body(NV n, NV delta, NV sd, NV sig_level, int tsample, int tside, bo
  // Ensure sig_level/tside is not truncated
 	NV p_tail = sig_level / (NV)tside;
 	NV qu = qt_tail(nu, p_tail); // qt(p, df, lower.tail=FALSE)
-	/*Below about n = 1.001 the tail is a power of t as small as t^-nu, and the
+	if (qu == -NV_INF) return 1.0; //a one-sided sig_level of 1 always rejects
+	/*Close to n = 1 the tail is a power of t as small as t^-nu, and the
 	critical value is past anything an NV holds: R's qt() is Inf there too and
 	its pt(Inf, ...) is 0, so the power is exactly 0 (power.t.test(n = 1,
 	delta = 1)$power).*/
@@ -14046,12 +14196,32 @@ static NV p_body(NV n, NV delta, NV sd, NV sig_level, int tsample, int tside, bo
 	}
 }
 
+/*The smallest n in [1, 2] whose critical value is a finite NV: 1.0022 on a
+double at sig_level = 0.05. The power jumps there from p_body()'s 0 to between
+one and two times sig_level / tside (for a delta not on the wrong side of 0), so
+a search that crossed it closed on the jump and returned that n for a power no n
+has.*/
+static NV ptt_min_n(NV sig_level, short int tsample, short int tside) {
+	const NV p_tail = sig_level / (NV)tside;
+	NV lo = 1.0, hi = 2.0;
+	if (!nv_isinf(qt_tail(1e-7 * (NV)tsample, p_tail))) return lo; //p_body()'s floor on nu
+	/*Halves [1, 2] once per bit of the widest NV, __float128's 113. The count
+	is what guarantees an end: an x87 register can hold a mid strictly between
+	two adjacent doubles, which the test for adjacent NVs would miss.*/
+	for (unsigned short int i = 0; i < 113; i++) {
+		const NV mid = 0.5 * (lo + hi);
+		if (mid <= lo || mid >= hi) break;
+		if (nv_isinf(qt_tail((mid - 1.0) * (NV)tsample, p_tail))) lo = mid; else hi = mid;
+	}
+	return hi;
+}
+
 /*power_t_test's inverse solvers
 
 Each of n, delta, sd and sig_level is recovered by driving p_body() to the
 requested power. The four searches differ only in which argument is free, so
 they share one context and one root finder.*/
-enum { PTT_N = 0, PTT_DELTA, PTT_SD, PTT_SIG };
+enum { PTT_N = 0, PTT_DELTA, PTT_SD, PTT_SIG, PTT_LOG_SIG }; //PTT_LOG_SIG: x is log(sig_level)
 
 typedef struct {
 	NV n, delta, sd, sig_level, target;
@@ -14066,6 +14236,7 @@ static NV ptt_f(const ptt_ctx *c, NV x) {
 		case PTT_N:     return p_body(x, c->delta, c->sd, c->sig_level, c->tsample, c->tside, c->strict) - c->target;
 		case PTT_DELTA: return p_body(c->n, x, c->sd, c->sig_level, c->tsample, c->tside, c->strict) - c->target;
 		case PTT_SD:    return p_body(c->n, c->delta, x, c->sig_level, c->tsample, c->tside, c->strict) - c->target;
+		case PTT_LOG_SIG: return p_body(c->n, c->delta, c->sd, nv_exp(x), c->tsample, c->tside, c->strict) - c->target;
 		default:        return p_body(c->n, c->delta, c->sd, x, c->tsample, c->tside, c->strict) - c->target;
 	}
 }
@@ -14086,6 +14257,14 @@ faster than the other, so a bracket-width test declares victory while the
 iterate is still poor; and R's uniroot() bracket-width default of
 .Machine$double.eps^0.25 is why R's own delta and sig.level come back with
 only four or five good digits.
+
+A short step is only a candidate, though. With a power of 0.9999 asked for, f
+is 1e-4 at the top of the n bracket and -1 at the bottom, so the first two
+secants land 1e-4 and 2e-4 below 1e7: under tol = 1.2e-4 that passed for
+convergence and 1e7 came back for an n of 259. So a short step is confirmed by
+one more evaluation, tol further along: a sign change there proves the root is
+within tol of x. Without one the bracket is halved instead, by its geometric
+mean where both ends are positive, since power_t_test()'s span 14 decades.
 
 Returns NaN when [lo, hi] holds no sign change. Callers croak on that instead
 of handing back a bracket endpoint dressed up as an answer, which is how
@@ -14109,15 +14288,19 @@ static NV illinois_root(root_fn f, const void *ctx, NV lo, NV hi, NV tol) { //ct
 	against roughly fifty for the unconditional halving and sixty for plain
 	bisection, and matches what Brent's method needs on the same brackets.*/
 	short int side = 0; // the endpoint the previous step replaced: -1 = lo, 1 = hi, 0 = neither yet
+	bool halve = FALSE; //the last short step was not convergence
 	for (unsigned short i = 0; i < 200; i++) {
 		x = hi - fhi * (hi - lo) / (fhi - flo);
 		/*an interpolation that lands on or outside the bracket (which the
 		halved stale value can produce) falls back to the midpoint*/
-		if (!(x > lo && x < hi)) x = 0.5 * (lo + hi);
+		if (halve && lo > 0.0) x = nv_sqrt(lo) * nv_sqrt(hi);
+		if ((halve && !(lo > 0.0)) || !(x > lo && x < hi)) x = 0.5 * (lo + hi);
+		halve = FALSE;
 		NV fx = f(ctx, x);
+		if (fx == 0.0) return x;
 		/*x == prev is the machine-precision floor: the step has stopped
 		changing the iterate at all, so no tol can ask for more.*/
-		if (fx == 0.0 || x == prev || nv_fabs(x - prev) <= tol * nv_fabs(x)) return x;
+		const bool is_short = x == prev || nv_fabs(x - prev) <= tol * nv_fabs(x);
 		prev = x;
 		if ((fx > 0.0) == (flo > 0.0)) {
 			lo = x; flo = fx;
@@ -14128,13 +14311,26 @@ static NV illinois_root(root_fn f, const void *ctx, NV lo, NV hi, NV tol) { //ct
 			if (side == 1) flo *= 0.5;
 			side = 1;
 		}
+		if (is_short) {
+			const NV reach = nv_fmax(tol, 2.0 * NV_EPSILON) * nv_fabs(x);
+			const NV y = side == -1 ? x + reach : x - reach; //towards the end x did not replace
+			if (!(y > lo && y < hi)) return x; //that end is nearer still, and has the other sign
+			const NV fy = f(ctx, y);
+			if (fy == 0.0 || (fy > 0.0) != (fx > 0.0)) return x;
+			if (side == -1) { lo = y; flo = fy; } else { hi = y; fhi = fy; }
+			halve = TRUE;
+		}
 	}
 	return x;
 }
 
 static NV ptt_fv(const void *restrict c, NV x) { return ptt_f((const ptt_ctx *)c, x); }
 
+/*A power of exactly 0 or 1 is a limit no finite argument attains, but one the
+NV power rounds to over most of the bracket, so an endpoint is a root to
+illinois_root(): power => 1 used to give an n of 1e7, as R does.*/
 static NV ptt_root(const ptt_ctx *c, NV lo, NV hi, NV tol) {
+	if (!(c->target > 0.0 && c->target < 1.0)) return NV_NAN;
 	return illinois_root(ptt_fv, c, lo, hi, tol);
 }
 
@@ -48749,10 +48945,11 @@ CODE:
 {
 	if (items < 1) usage_croak(aTHX_ "fisher_test", "a data reference is required");
 
-	SV *data_ref = ST(0);
 	NV conf_level = NV_CONF_95;
 	const char *alternative = "two.sided";
 
+	args_get_magic(aTHX_ ax, items); //a tied table was refused as "not a reference"
+	SV *data_ref = ST(0); //after args_get_magic(), which replaces it
 	for (Stack_off_t i = 1; i < items; i += 2) {
 		if (i + 1 >= items) usage_croak(aTHX_ "fisher_test", "odd number of named arguments");
 		const char *key = SvPV_nolen(ST(i));
@@ -48775,115 +48972,61 @@ CODE:
 	refused as "not an array ref". A tied row's cells are fine: ft_cell() runs
 	their magic.*/
 	data_ref = frame_untied(aTHX_ data_ref, 0);
-	SV *deref = SvRV(data_ref);
+	SV *deref = sv_2mortal(SvREFCNT_inc_simple_NN(SvRV(data_ref))); //held, as ft_row() holds a row
 	/*Parse the input into a flat nrow x ncol table of nonnegative counts.
 	Both a 2D array-of-arrays and a 2D hash-of-hashes are accepted, and any
 	dimensions >= 2x2 are supported (2x2 keeps the exact odds-ratio path;
 	everything else uses the R x C enumeration below).*/
-	unsigned nrow = 0, ncol = 0;
+	size_t nrow = 0, ncol = 0;
 	int64_t *cells = NULL; // cell counts, each at most 2^31 - 1 (see ft_cell())
 	ft_round_t rounding = { 0.0, 0.0, 0 };
 	if (SvTYPE(deref) == SVt_PVAV) {
 		AV *outer = (AV *)deref;
-		nrow = (int)(av_len(outer) + 1);
+		nrow = (size_t)(av_len(outer) + 1);
 		if (nrow < 2) croak("Outer array must have at least 2 rows");
-		SV **r0p = av_fetch(outer, 0, 0);
-		if (!r0p || !SvROK(*r0p) || SvTYPE(SvRV(*r0p)) != SVt_PVAV)
-			croak("Invalid 2D array structure: each row must be an array ref");
-		ncol = (int)(av_len((AV *)SvRV(*r0p)) + 1);
-		if (ncol < 2) croak("Each row must have at least 2 columns");
-	/*On the save stack: ft_cell() below croaks on an undef, non-numeric or
-	negative cell, and croak() does not reach the Safefree() at the end of the
-	function.  A bad cell in an r x c table leaked the whole cell buffer --
-	3.2 KB on a 20 x 20 table, growing with the table.*/
-		Newx(cells, (size_t)nrow * ncol, int64_t); SAVEFREEPV(cells);
-		for (unsigned rr = 0; rr < nrow; rr++) {
-			SV **rp = av_fetch(outer, rr, 0);
-			if (!rp || !SvROK(*rp) || SvTYPE(SvRV(*rp)) != SVt_PVAV) {
-				croak("Invalid 2D array structure: each row must be an array ref");
+		for (size_t rr = 0; rr < nrow; rr++) {
+			AV *row = (AV *)ft_row(aTHX_ av_at(aTHX_ outer, (SSize_t)rr), SVt_PVAV);
+			if (!row) croak("Invalid 2D array structure: each row must be an array ref");
+			const size_t len = (size_t)(av_len(row) + 1);
+			if (rr == 0) {
+				ncol = len;
+				if (ncol < 2) croak("Each row must have at least 2 columns");
+				cells = ft_cells(nrow, ncol);
+			} else if (len != ncol) {
+				croak("All rows must have the same number of columns (%" UVuf ")", (UV)ncol);
 			}
-			AV *row = (AV *)SvRV(*rp);
-			if ((av_len(row) + 1) != (SSize_t)ncol) {
-				croak("All rows must have the same number of columns (%d)", ncol);
-			}
-			for (unsigned cc = 0; cc < ncol; cc++)
+			for (size_t cc = 0; cc < ncol; cc++)
 	/*av_at() for the same reason as binom_test above: *av_fetch() on a hole
 	is a NULL dereference, and ft_cell() already rejects a NULL sv.*/
-				cells[rr * ncol + cc] = ft_cell(aTHX_ av_at(aTHX_ row, cc), "array cell", &rounding);
+				cells[rr * ncol + cc] = ft_cell(aTHX_ av_at(aTHX_ row, (SSize_t)cc), "array cell", &rounding);
 		}
-		} else if (SvTYPE(deref) == SVt_PVHV) {
-		/*Rows are ordered by lexical key sort, and columns by the sorted keys
+	} else if (SvTYPE(deref) == SVt_PVHV) {
+		/*Rows are ordered by their sorted keys, and columns by the sorted keys
 		of the first row, so the result is deterministic regardless of
 		Perl's hash randomization.  Every row must expose that same column
 		key set.*/
 		HV *outer = (HV *)deref;
-		nrow = (unsigned)hv_nkeys(aTHX_ outer); //not HvUSEDKEYS: it reads 0 for a tied hash
+		AV *rkeys = ft_sorted_keys(aTHX_ outer), *ckeys = NULL;
+		nrow = (size_t)(av_len(rkeys) + 1);
 		if (nrow < 2) croak("Outer hash must have at least 2 keys");
-	/*rows and cols join cells on the save stack: ft_cell() croaks from inside
-	the fill loop below, where both are live, and the explicit frees could
-	only cover the checks written before it.*/
-		ft_kv *rows = NULL; Newx(rows, nrow, ft_kv); SAVEFREEPV(rows);
-		ITER_KEEP_BEGIN(outer);
-		hv_iterinit(outer);
-/*Bounded by rows[] but run to the end, so a tied walk is finished rather than
-restarted (see cfilter). The keys are mortal copies, which a tied iterator's
-next step cannot free; he_val() runs a tied row's get magic.*/
-		unsigned nseen = 0; //read after the loop: a tied hash may hand back fewer than it counted
-		for (HE *e; (e = hv_iternext(outer)) != NULL; ) {
-			if (nseen == nrow) continue;
-			rows[nseen].k = SvPV_nolen(hv_iterkeysv(e));
-			rows[nseen].v = he_val(aTHX_ outer, e);
-			nseen++;
-		}
-		ITER_KEEP_END;
-		if (nseen < 2) croak("Outer hash must have at least 2 keys");
-		nrow = nseen;
-		qsort(rows, nrow, sizeof(ft_kv), ft_kv_cmp);
-
-		if (!SvROK(rows[0].v) || SvTYPE(SvRV(rows[0].v)) != SVt_PVHV) {
-			croak("Inner elements must be hash refs");
-		}
-		HV *first = (HV *)SvRV(rows[0].v);
-		ncol = (unsigned)hv_nkeys(aTHX_ first);
-		if (ncol < 2) croak("Inner hashes must have at least 2 keys");
-		ft_kv *cols = NULL; Newx(cols, ncol, ft_kv); SAVEFREEPV(cols);
-		ITER_KEEP_BEGIN(first);
-		hv_iterinit(first);
-		nseen = 0; //as for rows: bounded by cols[], run to the end
-		for (HE *e; (e = hv_iternext(first)) != NULL; ) {
-			if (nseen == ncol) continue;
-			cols[nseen].k = SvPV_nolen(hv_iterkeysv(e));
-			cols[nseen].v = NULL;
-			nseen++;
-		}
-		ITER_KEEP_END;
-		if (nseen < 2) croak("Inner hashes must have at least 2 keys");
-		ncol = nseen;
-		qsort(cols, ncol, sizeof(ft_kv), ft_kv_cmp);
-
-		Newx(cells, (size_t)nrow * ncol, int64_t); SAVEFREEPV(cells); // see the AoA branch
-		for (unsigned rr = 0; rr < nrow; rr++) {
-			if (!SvROK(rows[rr].v) || SvTYPE(SvRV(rows[rr].v)) != SVt_PVHV)
-				croak("Inner elements must be hash refs");
-			HV *in = (HV *)SvRV(rows[rr].v);
-			if (hv_nkeys(aTHX_ in) != (size_t)ncol) {
-				croak("All rows must have the same %d column keys", ncol);
+		for (size_t rr = 0; rr < nrow; rr++) {
+			SV *rkey = AvARRAY(rkeys)[rr]; //rkeys, ckeys: ft_sorted_keys() leaves no hole
+			HV *in = (HV *)ft_row(aTHX_ hv_cell(aTHX_ outer, rkey), SVt_PVHV);
+			if (!in) croak("Inner elements must be hash refs");
+			if (rr == 0) {
+				ckeys = ft_sorted_keys(aTHX_ in);
+				ncol = (size_t)(av_len(ckeys) + 1);
+				if (ncol < 2) croak("Inner hashes must have at least 2 keys");
+				cells = ft_cells(nrow, ncol);
+			} else if (hv_nkeys(aTHX_ in) != ncol) {
+				croak("All rows must have the same %" UVuf " column keys", (UV)ncol);
 			}
-			for (unsigned cc = 0; cc < ncol; cc++) {
-				const I32 klen = (I32)strlen(cols[cc].k);
- //a tied row's fetch always returns an entry, so whether the key is there is asked first
-				SV **vp = (SvRMAGICAL(in) && !hv_exists(in, cols[cc].k, klen))
-				        ? NULL : hv_fetch(in, cols[cc].k, klen, 0);
-				if (!vp) {
-	/*Capture the key pointers (they point into still-live mortal SV
-	buffers, not into rows/cols) before freeing the arrays --
-	otherwise croak() reads freed memory, which SIGBUSes on
-	strict allocators such as FreeBSD's.*/
-					const char *rk = rows[rr].k;
-					const char *ck = cols[cc].k;
-					croak("Row '%s' is missing column key '%s'", rk, ck);
-				}
-				cells[rr * ncol + cc] = ft_cell(aTHX_ *vp, "hash cell", &rounding); //ft_cell() runs a tied value's FETCH
+			for (size_t cc = 0; cc < ncol; cc++) {
+				SV *ckey = AvARRAY(ckeys)[cc];
+				SV *cell = hv_cell(aTHX_ in, ckey);
+				if (!cell)
+					croak("Row '%" SVf "' is missing column key '%" SVf "'", SVfARG(rkey), SVfARG(ckey));
+				cells[rr * ncol + cc] = ft_cell(aTHX_ cell, "hash cell", &rounding); //ft_cell() runs a tied value's FETCH
 			}
 		}
 	} else {
@@ -48896,17 +49039,17 @@ next step cannot free; he_val() runs a tied row's get magic.*/
 	needs 2^32 cells to reach 2^63, which is more memory than it can be given,
 	so this refusal is a guard and not a limit anyone meets.*/
 	NV total_nv = 0.0;
-	for (size_t i = 0; i < (size_t)nrow * ncol; i++) total_nv += (NV)cells[i];
+	for (size_t i = 0; i < nrow * ncol; i++) total_nv += (NV)cells[i];
 	if (!(total_nv < (NV)INT64_MAX)) // (NV)INT64_MAX is 2^63 once rounded, so strictly below it
 		croak_nv("fisher_test: the table's total, %.0" NVff ", is too large", total_nv);
 	if (!(nrow == 2 && ncol == 2) && total_nv > FT_RXC_TOTAL_MAX)
-		croak_nv("fisher_test: the %ux%u table's total, %.0" NVff ", is too large for the exact r x c test "
-		         "(the limit is 10000000; a 2x2 table has none)", nrow, ncol, total_nv);
+		croak_nv("fisher_test: the %" UVuf "x%" UVuf " table's total, %.0" NVff ", is too large for the exact r x c test "
+		         "(the limit is 10000000; a 2x2 table has none)", (UV)nrow, (UV)ncol, total_nv);
 	/*R's FEXACT stops on an all-zero r x c table ("FEXACT error 3. All
 	elements of TABLE are zero."); its 2x2 path has no such check and answers
 	p = 1, odds ratio 0, CI [0, Inf], which the 2x2 code below gives too.*/
 	if (total_nv == 0.0 && !(nrow == 2 && ncol == 2))
-		croak("fisher_test: all elements of the %ux%u table are zero", nrow, ncol);
+		croak("fisher_test: all elements of the %" UVuf "x%" UVuf " table are zero", (UV)nrow, (UV)ncol);
 	ft_round_warn(aTHX_ &rounding); //before anything is allocated, so a dying __WARN__ handler leaks nothing
 	/*Mortal until it is returned: the r x c croak below used to leak it and
 	the two values already stored in it.*/
@@ -48930,7 +49073,7 @@ next step cannot free; he_val() runs a tied row's get magic.*/
 	} else { //R x C: only the two-sided p-value is defined (no odds ratio / CI)
 		NV p_val = fisher_rxc_pvalue(aTHX_ cells, nrow, ncol);
 		if (p_val < 0) {
-			croak("fisher_test: %ux%u table is too large for exact enumeration", nrow, ncol);
+			croak("fisher_test: %" UVuf "x%" UVuf " table is too large for exact enumeration", (UV)nrow, (UV)ncol);
 		}
 		hv_stores(ret, "alternative", newSVpv("two.sided", 0));
 		hv_stores(ret, "p_value", newSVnv(p_val));
@@ -48958,6 +49101,7 @@ CODE:
 	bisection it replaced.*/
 	NV tol = 1e-12;
 
+	args_get_magic(aTHX_ ax, items); //before any SvOK() reads an argument
 	if (items % 2 != 0) usage_croak(aTHX_ "power_t_test", "arguments must be name => value pairs");
 	for (Stack_off_t i = 0; i < items; i += 2) { //items' own type: an unsigned short wraps past 65535
 		const char*key = SvPV_nolen(ST(i));
@@ -49020,6 +49164,9 @@ CODE:
 	if (!is_null_sd && sd < 0.0)
 		croak_nv("power_t_test: 'sd' must not be negative, not %" NVgf, sd);
 
+	if (!(tol >= 0.0) || nv_isinf(tol)) //0 asks for the last bit
+		croak_nv("power_t_test: 'tol' must be a finite number, 0 or more, not %" NVgf, tol);
+
 	/*R reaches these through match.arg(), so a misspelling is an error there.
 	Silently reading an unrecognised type as "two.sample" turned every typo
 	into a plausible-looking answer for the wrong test.*/
@@ -49055,18 +49202,24 @@ CODE:
 		c.which = PTT_N;
 		NV low = 2.0, high = 1e7;
 	/*R's uniroot(extendInt = "upX") moves the bracket down when the power at 2
-	is already past the target, and the power is 0 from n = 1 on down (see
-	p_body()), so the root of a target between 0 and the power at 2 lies in
-	(1, 2): power_t_test(power => 0.01, delta => 0.1) is 1.07783, as R's.*/
-		if (power > 0.0 && ptt_f(&c, low) > 0.0) {
+	is already past the target, and so does this, as far as the first n with a
+	finite critical value. The power there is at least sig_level / tside, and a
+	target below it has no n: power_t_test(power => 0.01, delta => 0.1) croaks,
+	where R's 1.0778 is a jump in its pt(ncp =), from 0.0016 to 0.0275.
+
+	A one-sided test pointed the wrong way has a power that falls from there
+	as n rises, so its bracket is the whole range.*/
+		const bool falls = tside == 1 && delta < 0.0;
+		if (falls) low = ptt_min_n(sig_level, tsample, tside);
+		else if (ptt_f(&c, low) > 0.0) {
 			high = low;
-			low = 1.0;
+			low = ptt_min_n(sig_level, tsample, tside);
 		} else
 		while (high < 1e12 && ptt_f(&c, high) < 0.0) high *= 2.0;
 		n = ptt_root(&c, low, high, tol);
 		if (n != n) croak_nv("power_t_test: no 'n' in [%" NVgf ", %" NVgf "] gives a power of %" NVgf " "
 			  "(delta = %" NVgf ", sd = %" NVgf ", sig_level = %" NVgf ")",
-			  low, high, power, delta, sd, sig_level);
+			  low, high, power, less ? -delta : delta, sd, sig_level);
 	} else if (is_null_sd) {
 		/*power falls as sd rises. The bracket scales with |delta|, so a delta of
 		0 collapses it to a single point -- R fails there with "lower < upper is
@@ -49079,26 +49232,53 @@ CODE:
 		sd = ptt_root(&c, low, high, tol);
 		if (sd != sd) croak_nv("power_t_test: no 'sd' in [%" NVgf ", %" NVgf "] gives a power of %" NVgf " "
 			  "(n = %" NVgf ", delta = %" NVgf ", sig_level = %" NVgf ")",
-			  low, high, power, n, delta, sig_level);
+			  low, high, power, n, less ? -delta : delta, sig_level);
 	} else if (is_null_delta) {
 		if (!(sd > 0.0)) croak("power_t_test: cannot solve for 'delta' unless 'sd' is positive");
 		c.which = PTT_DELTA;
 		NV low = sd * 1e-7, high = sd * 1e7;
+		if (ptt_f(&c, low) > 0.0) {
+			/*A one-sided power below sig_level belongs to a delta on the other
+			side of 0, where R's extendInt = "upX" looks too. A two-sided test
+			has no such delta: it uses |delta|, so R's negative answer there does
+			not give back the power asked for. Its delta can only be nearer 0,
+			as for an n of 1e16.*/
+			high = low;
+			if (tside == 1) {
+				low = -sd;
+				while (low > -sd * 1e12 && ptt_f(&c, low) > 0.0) low *= 2.0;
+			} else
+				while (low > sd * 1e-12 && ptt_f(&c, low) > 0.0) low *= 0.5;
+		} else
 		while (high < sd * 1e12 && ptt_f(&c, high) < 0.0) high *= 2.0;
 		delta = ptt_root(&c, low, high, tol);
 		if (delta != delta) croak_nv("power_t_test: no 'delta' in [%" NVgf ", %" NVgf "] gives a power of %" NVgf " "
 			  "(n = %" NVgf ", sd = %" NVgf ", sig_level = %" NVgf ")",
-			  low, high, power, n, sd, sig_level);
+			  less ? -high : low, less ? -low : high, power, n, sd, sig_level);
 	} else { //is_null_sig_level
 
 		/*A significance level is a probability, so unlike the others this bracket
 		cannot be widened. R widens it anyway (extendInt = "yes") and will
 		happily return a sig.level above 1; refusing is the honest answer.*/
 		c.which = PTT_SIG;
-		sig_level = ptt_root(&c, 1e-10, 1.0 - 1e-10, tol);
+		NV low = 1e-10, high = 1.0 - 1e-10; //R's bracket
+		if (ptt_f(&c, low) > 0.0) {
+			/*The level is below R's bracket: n => 100, delta => 2, power => 0.9
+			needs 3.1e-27. It is searched for in logs, and tol is divided by the
+			largest |log| there to stay relative to sig_level itself. The loop
+			stops at 1e-299, not at the 1e-300 it sets: x87 code compares low
+			with an unrounded 1e-300, found it larger, and never ended.*/
+			while (low > 1e-299 && ptt_f(&c, low) > 0.0) {
+				high = low;
+				low = low > 1e-150 ? low * low : 1e-300;
+			}
+			c.which = PTT_LOG_SIG;
+			sig_level = nv_exp(ptt_root(&c, nv_log(low), nv_log(high), tol / -nv_log(low)));
+		} else
+			sig_level = ptt_root(&c, low, high, tol);
 		if (sig_level != sig_level) croak_nv("power_t_test: no 'sig_level' in (0, 1) gives a power of %" NVgf " "
 			  "(n = %" NVgf ", delta = %" NVgf ", sd = %" NVgf ")",
-			  power, n, delta, sd);
+			  power, n, less ? -delta : delta, sd);
 	}
 	if (less) delta = -delta; //back to the caller's sign
 	HV*ret = newHV();

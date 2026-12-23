@@ -1988,7 +1988,7 @@ usage: power_t_test([n => N] [, delta => DELTA] [, sd => SD]
 As R's power.t.test(): whichever one of the first five is undef is solved for.
 
 options:
-  n => N                 observations per group, at least 2
+  n => N                 observations per group, above 0
   delta => DELTA         true difference in means
   sd => SD               standard deviation (default: 1)
   sig_level => ALPHA     significance level, in [0, 1] (default: 0.05)
