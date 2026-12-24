@@ -8287,7 +8287,7 @@ Notes:
  assign($hoa, z => sub { $_->{x} *= 10; $_->{x} + 1 });   # x is now 10 times bigger too
 
   For a HoA, that one view is re-pointed at each row in turn. A key the block adds to it is gone on the next row and never reaches the frame; a key it deletes comes back, and the column stays. Writing to a cell past the end of a short column is dropped rather than growing the column. A block that I<keeps> C<$_> (pushes it somewhere, or returns it) keeps that one view, which shows whichever row was visited last. A tied HoA, or one with a tied column, is the exception: its view is a fresh hash of copies on every row.
-- B<Leave a block with C<return>, not C<next> or C<last>.> On a HoA, C<next> or C<last> outside a loop of the block's own dies with "Can't "next" outside a loop block".
+- B<< Leave a block with C<return>, not C<next> or C<last>. >> On a HoA, C<next> or C<last> outside a loop of the block's own dies with "Can't "next" outside a loop block".
 - B<The arguments are copies.> A block may change C<$_[0]>, C<$_[1]> or C<$_[2]> themselves, as C<$_[2] =~ s/^r//> does, without renaming or losing a row.
 - B<It modifies your data frame.> If you need to keep the original, pass a copy: C<assign(clone($df), ...)>.
 - Reusing a column name B<overwrites> that column.
@@ -14612,7 +14612,7 @@ or
  max(@arr, 4, 5)
 
 max will die if any undefined values are provided. A C<NaN> anywhere in the input makes the answer C<NaN>, as it does in R.
-An integer answer above 2**53 is returned as that integer, not rounded to a floating-point value. A value that ties with it as a floating-point value and is not an integer argument may be the true answer, and the answer is then the floating-point value: on a double build C<min(9007199254740992.0, 9007199254740993)> is C<9007199254740992>. Elements of a tied array, tied or overloaded elements, and numeric strings that are not integers count as such values when they tie.
+An integer answer above 2**53 is returned as that integer, not rounded to a floating-point value. A value that ties with it as a floating-point value and is not an integer argument may be the true answer, and the answer is then the floating-point value: on a double build C<min(9007199254740992.0, 9007199254740993)> is C<9007199254740992>. A numeric string that is not an integer counts as its floating-point value. Elements of a tied array, and tied or overloaded elements, are not read twice, so when one ties the answer is the floating-point value.
 See L</"Compared with List::Util"> under C<sum> for the other ways it differs from List::Util's C<max>.
 
 =head2 mcnemar_test
@@ -14902,7 +14902,7 @@ or
  min(@arr, 4, 5)
 
 min will die if any undefined values are provided. A C<NaN> anywhere in the input makes the answer C<NaN>, as it does in R.
-An integer answer above 2**53 is returned as that integer, not rounded to a floating-point value. A value that ties with it as a floating-point value and is not an integer argument may be the true answer, and the answer is then the floating-point value: on a double build C<min(9007199254740992.0, 9007199254740993)> is C<9007199254740992>. Elements of a tied array, tied or overloaded elements, and numeric strings that are not integers count as such values when they tie.
+An integer answer above 2**53 is returned as that integer, not rounded to a floating-point value. A value that ties with it as a floating-point value and is not an integer argument may be the true answer, and the answer is then the floating-point value: on a double build C<min(9007199254740992.0, 9007199254740993)> is C<9007199254740992>. A numeric string that is not an integer counts as its floating-point value. Elements of a tied array, and tied or overloaded elements, are not read twice, so when one ties the answer is the floating-point value.
 See L</"Compared with List::Util"> under C<sum> for the other ways it differs from List::Util's C<min>.
 
 =head2 mode
