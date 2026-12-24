@@ -1648,11 +1648,13 @@ cor.test() runs complete.cases()).
 The scan is re-entered after each element it would not take, instead of giving
 up on the rest of the column: a single undef in the middle of a numeric vector
 is ordinary in real data, and letting it force the remaining million elements
-through av_fetch() would give most of the column away for one NA.*/
-static void av_extract_or_nan(pTHX_ AV *av, SSize_t len, NV *out){
+through av_fetch() would give most of the column away for one NA.
+
+av_extract_from() starts at element j, for cor(), which has read element 0
+already to see whether its argument is a matrix.*/
+static void av_extract_from(pTHX_ AV *av, SSize_t j, SSize_t len, NV *out){
 	const bool plain_av = !SvRMAGICAL((SV *)av);
-	SSize_t j = 0;
-	size_t n = 0; //stays equal to j: one value written per element read
+	size_t n = (size_t)j; //stays equal to j: one value written per element read
 	while (j < len) {
 		if (plain_av) av_scan_extract(av, &j, len, out, &n);
 		if (j >= len) break;
@@ -1662,6 +1664,9 @@ static void av_extract_or_nan(pTHX_ AV *av, SSize_t len, NV *out){
 		}
 		j++;
 	}
+}
+static void av_extract_or_nan(pTHX_ AV *av, SSize_t len, NV *out){
+	av_extract_from(aTHX_ av, 0, len, out);
 }
 //SvROK = scalar value reference is OK
 
@@ -5734,11 +5739,30 @@ test_very_small_input_values (y down to 2e-245) came back NaN rather than
 0.7272930540750450.  R gets those two right by summing in long double; this is
 SciPy's remedy for the same problem, applied only where it is needed.
 
+A column whose sum, or whose distance from its mean, can overflow is scaled
+down by a power of two before either is taken: up to 0.3507
+cor([1.7e308, 1.6e308, 1.5e308, 1e308], [1, 2, 4, 3]) was NaN, where R gives
+-0.498.  With 2**e > n every partial sum stays under NV_MAX, and as n is at
+least 2, so 2**e at least 4, every deviation stays under NV_MAX / 2.
+
 A NaN anywhere makes the whole column NaN, which cor_from_centred() turns into
 a NaN r, as R's cor() does at use = "everything".*/
 static void cor_centre(NV *restrict a, size_t n, NV *restrict cs, NV *restrict vv) {
 	NV s = 0;
-	for (size_t i = 0; i < n; i++) s += a[i];
+	bool big = FALSE; // TRUE = some value is past NV_MAX / 4 in size, infinite or NaN
+	for (size_t i = 0; i < n; i++) {
+		s += a[i];
+		big |= !(nv_fabs(a[i]) <= NV_MAX / 4);
+	}
+	if (big || !nv_isfinite(s)) {
+		int e = 0; //int: the exponent type of nv_frexp() and nv_ldexp()
+		(void)nv_frexp((NV)n, &e); //n < 2**e
+		s = 0;
+		for (size_t i = 0; i < n; i++) {
+			a[i] = nv_ldexp(a[i], -e); //an infinity or a NaN stays one
+			s += a[i];
+		}
+	}
 	const NV m = s / n;
 	NV c = 0, q = 0;
 	for (size_t i = 0; i < n; i++) {
@@ -5753,7 +5777,7 @@ static void cor_centre(NV *restrict a, size_t n, NV *restrict cs, NV *restrict v
 			const NV ad = nv_fabs(a[i]);
 			if (ad > amax) amax = ad;
 		}
- //amax is 0 on a constant column, and infinite when x - m itself overflowed
+ //amax is 0 on a constant column, and infinite when the column holds an infinity
 		if (amax > 0 && nv_isfinite(amax)) {
 			c = 0; q = 0;
 			for (size_t i = 0; i < n; i++) {
@@ -5776,14 +5800,20 @@ the honest answer is "no variance to correlate".  The root is taken of the
 product when the product is a normal number, which is every ordinary case, and
 of each factor separately when the product would overflow or underflow: a
 column held at 1e200 and one held at 1e-200 both have representable sums of
-squares, but not a representable product of them.*/
+squares, but not a representable product of them.
+
+Rounding can carry the quotient past 1, so it is held to [-1, 1], as R's
+CLAMP() does in cov.c.  Up to 0.3507 it was not: over 40000 random x with
+y = a * x + b, 22% of the answers were above 1, by up to 6.7e-16, and
+sqrt(1 - r**2) of one is NaN.*/
 static NV cor_from_centred(NV sxy, NV cx, NV vxx, NV cy, NV vyy, size_t n) {
 	const NV vxy = sxy - cx * cy / n;
 	if (!(vxx > 0.0 && vyy > 0.0)) return NV_NAN;
 	const NV p = vxx * vyy;
 	const NV den = (p >= NV_MIN && p <= NV_MAX) ? nv_sqrt(p) : nv_sqrt(vxx) * nv_sqrt(vyy);
 	if (den == 0.0) return NV_NAN;
-	return vxy / den;
+	const NV r = vxy / den;
+	return r > 1.0 ? 1.0 : r < -1.0 ? -1.0 : r; //a NaN passes through
 }
 
 /*Pearson correlation of two vectors, two-pass about the sample means.
@@ -5844,6 +5874,33 @@ static NV nv_cov2(const NV *x, const NV *y, size_t n) {
 		}
 		return (sxy - cx * cy / n) / (n - 1);
 	}
+}
+
+/*Scale a[0..n-1] by a power of two so that its largest size is in [0.5, 1),
+and return the exponent that undoes it.  A column that is all zeros, or holds
+an infinity, is left alone and gives 0.*/
+static int nv_scale_unit(NV *restrict a, size_t n) { //int: the exponent type of nv_frexp() and nv_ldexp()
+	NV amax = 0;
+	for (size_t i = 0; i < n; i++) {
+		const NV v = nv_fabs(a[i]);
+		if (v > amax) amax = v;
+	}
+	if (!(amax > 0) || nv_isinf(amax)) return 0;
+	int e = 0;
+	(void)nv_frexp(amax, &e);
+	for (size_t i = 0; i < n; i++) a[i] = nv_ldexp(a[i], -e);
+	return e;
+}
+
+/*nv_cov2() again on scaled columns, for when it did not come out finite: a
+sum, a deviation, a product or the sum of products had overflowed, though the
+covariance itself need not.  Up to 0.3507 cov([1.7e308, 1.6e308, 1.5e308,
+1e308], [1, 2, 4, 3]) was NaN, where R gives -2e307.  A covariance past
+NV_MAX still comes back infinite, and an infinite value still gives NaN.  x and
+y are scaled in place, so they are the caller's scratch.*/
+static NV nv_cov2_rescaled(NV *restrict x, NV *restrict y, size_t n) {
+	const int ex = nv_scale_unit(x, n), ey = nv_scale_unit(y, n);
+	return nv_ldexp(nv_cov2(x, y, n), ex + ey);
 }
 
 //(x,y) pair sorted by x ascending, then y ascending — for Kendall's tau.
@@ -6161,14 +6218,34 @@ static bool nv_all_equal(const NV *a, size_t n) {
 	}
 	return 1;
 }
-/*A mortal array holding a reference to each of n rows, so that perl code run
-while they are read cannot free one.  One av_push() per row, where a
-SAVEFREESV() per row would take a save-stack entry each.*/
-static AV *row_keep(pTHX_ SV *const *restrict rows, size_t n) {
-	AV *keep = (AV*)sv_2mortal((SV*)newAV());
-	if (n) av_extend(keep, (SSize_t)n - 1);
-	for (size_t i = 0; i < n; i++) av_push(keep, SvREFCNT_inc_simple_NN(rows[i]));
-	return keep;
+/*Element 0 of cor()'s x or y, which tells a matrix from a vector.
+
+Its get magic runs here and nowhere else: up to 0.3507 it did not run at all,
+so cor() of a tied array of rows took the matrix for a vector and returned 1.
+A row is returned held for the rest of the call.  Anything else returns NULL,
+with the element's number in *v (NaN when it is not a number) and *bad_ref,
+where the caller asks for it, TRUE when it is a reference that no overload can
+make a number.*/
+static AV *cor_first(pTHX_ AV *av, NV *restrict v, bool *restrict bad_ref) {
+	SV *sv = av_slow_at(aTHX_ av, 0);
+	*v = NV_NAN;
+	if (!sv) return NULL;
+	if (SvROK(sv)) {
+		if (SvTYPE(SvRV(sv)) == SVt_PVAV) return (AV *)sv_hold(aTHX_ SvRV(sv));
+		if (bad_ref) *bad_ref = !SvAMAGIC(sv);
+	}
+	if (sv_lln_nomg(aTHX_ sv)) *v = SvNV_nomg(sv);
+	return NULL;
+}
+
+/*Row i of cor()'s matrix `what` ("x" or "y"), put in `held`, or a croak.  The
+row's get magic runs here: a tied element was read as the row it held before
+it was tied, up to 0.3507.*/
+static AV *cor_row_at(pTHX_ AV *av, size_t i, AV *held, const char *restrict what) {
+	SV *rv = av_slow_at(aTHX_ av, (SSize_t)i);
+	if (!rv || !SvROK(rv) || SvTYPE(SvRV(rv)) != SVt_PVAV)
+		croak("cor: %s row %" UVuf " is not an array ref", what, (UV)i);
+	return (AV *)rows_hold(aTHX_ held, SvRV(rv));
 }
 
 /*Transpose an AoA matrix into one NV buffer per column, for cor()'s matrix
@@ -6192,7 +6269,7 @@ through a NaN, so an incomplete pair makes the whole entry NaN, which is what
 R's cor() does at its default use = "everything".  cov() and cor_test() are
 the ones that compact to the pairwise-complete observations first.
 
-rows[] must be held by the caller (row_keep()): perl code run from inside a
+rows[] must be held by the caller (rows_hold()): perl code run from inside a
 cell (a tied FETCH, an overloaded 0+, a __WARN__ handler on a non-numeric
 string) can empty the outer array, which up to 0.341 left the later entries
 dangling.*/
@@ -40005,6 +40082,7 @@ SV* cov(...)
 	screen from usage_croak() and not xsubpp's bare "Usage:" line.*/
 		if (items < 2 || items > 3)
 			usage_croak(aTHX_ "cov", "expected 2 or 3 arguments, got %" IVdf, (IV)items);
+		args_get_magic(aTHX_ ax, items); //before any SvROK() reads an argument
 		SV *x_sv = ST(0), *y_sv = ST(1); // no restrict: perl-managed
 		const char *method = items > 2 ? SvPV_nolen(ST(2)) : "pearson";
  // 1. Validate inputs are Array References
@@ -40087,6 +40165,7 @@ SV* cov(...)
 					ans = nv_cov2(rx, ry, n);
 				} else {
 					ans = nv_cov2(x_val, y_val, n);
+					if (!nv_isfinite(ans)) ans = nv_cov2_rescaled(x_val, y_val, n);
 				}
 			}
 			RETVAL = newSVnv(ans);
@@ -43214,6 +43293,7 @@ CODE:
 	shows.  Only the first used to be parsed, so the documented form read the
 	string 'x' as x and then croaked "unknown argument 'y'".  A first argument
 	that is a reference, or undef, is positional x; anything else is a key.*/
+	args_get_magic(aTHX_ ax, items); //before any SvOK() or SvROK() reads an argument
 	const bool positional = items >= 1 && (SvROK(ST(0)) || !SvOK(ST(0)));
 	const Stack_off_t first = positional ? 2 : 0; //where the key/value pairs start
 	if (items < first)
@@ -43292,17 +43372,15 @@ CODE:
 	if (n < 3) {
 		croak("not enough finite observations");
 	}
-	if (is_pearson) {//Welford's one-pass algorithm for Pearson correlation
-		NV mean_x = 0.0, mean_y = 0.0, M2_x = 0.0, M2_y = 0.0, cov = 0.0;
-		for (size_t i = 0; i < n; i++) {
-			NV dx = x[i] - mean_x;
-			mean_x += dx / (i + 1);
-			NV dy = y[i] - mean_y;
-			mean_y += dy / (i + 1);
-			M2_x += dx * (x[i] - mean_x);
-			M2_y += dy * (y[i] - mean_y);
-			cov  += dx * (y[i] - mean_y);
-		}
+	if (is_pearson) {
+		/*cor()'s own arithmetic, so the two agree to the last bit.  Welford's
+		one-pass update stood here up to 0.3507: its sums of squares overflowed
+		for values around 1e160, which gave estimate 0 with p = 1 for data whose
+		r is -0.8, and underflowed around 1e-170, which gave NaN.  A constant
+		column is looked for by value, as cor() does, rather than left to round
+		to a variance of exactly 0.*/
+		const bool constant = nv_all_equal(x, n) || nv_all_equal(y, n);
+		estimate = constant ? NV_NAN : pearson_corr(x, y, n);
 		/*A column with no variance has no correlation to report, and saying so
 		is the whole point: R's cor() returns NA there with the warning "the
 		standard deviation is zero", and cor.test() prints t = NA, df = 2,
@@ -43310,21 +43388,16 @@ CODE:
 		statistic 0, p-value 1 -- which reads as a real, well-supported null
 		result and no caller can tell the two apart.  Nothing else in this file
 		agreed with it either: cor() croaks ("standard deviation of x is 0"),
-		the shared pearson_cor() helper returns NV_NAN, and the kendall branch
+		the shared pearson_corr() helper returns NV_NAN, and the kendall branch
 		below already answers NaN on its own degenerate denominator.
 
-		The guard is a flag rather than a test of `estimate` because none of
-		incbeta_xy(), nv_tanh() or std_qnorm() is audited for NaN input; the
-		degenerate case skips them instead of relying on NaN to propagate.*/
-		const bool no_variance = !(M2_x > 0.0) || !(M2_y > 0.0);
+		None of incbeta_xy(), nv_tanh() or std_qnorm() is audited for NaN input,
+		so the degenerate case, and an infinite value's, skips them instead of
+		relying on NaN to propagate.*/
 		df = (NV)(n - 2);
-		if (no_variance) {
-			estimate = statistic = p_value = ci_lower = ci_upper = NV_NAN;
+		if (nv_isnan(estimate)) {
+			statistic = p_value = ci_lower = ci_upper = NV_NAN;
 		} else {
-			estimate = cov / nv_sqrt(M2_x * M2_y);
- //Clamp to [-1, 1] to guard against floating-point overshoot
-			if      (estimate >  1.0) estimate =  1.0;
-			else if (estimate < -1.0) estimate = -1.0;
 			/*guard divide-by-zero when |estimate| == 1 exactly.
 			A perfect correlation gives t = ±Inf, matching R's behaviour.*/
 			NV denom_t = 1.0 - estimate * estimate;
@@ -47590,6 +47663,7 @@ SV* cor(...)
 	screen from usage_croak() and not xsubpp's bare "Usage:" line.*/
 	if (items < 1 || items > 3)
 		usage_croak(aTHX_ "cor", "expected 1 to 3 arguments, got %" IVdf, (IV)items);
+	args_get_magic(aTHX_ ax, items); //before any SvOK() or SvROK() reads an argument
 	SV *x_sv = ST(0); // no restrict here or below: perl-managed
 	SV *y_sv = items > 1 ? ST(1) : &PL_sv_undef;
 	const char *method = items > 2 ? SvPV_nolen(ST(2)) : "pearson";
@@ -47611,14 +47685,6 @@ SV* cor(...)
 	size_t nx   = av_len(x_av) + 1;
 	if (nx == 0) croak("cor: x is empty");
 
- // detect whether x is a flat vector or a matrix (AoA)
-	bool x_is_matrix = 0;
-	{
-		SV**fp = av_fetch(x_av, 0, 0);
-		if (fp && SvROK(*fp) && SvTYPE(SvRV(*fp)) == SVt_PVAV)
-			x_is_matrix = 1;
-	}
-
 	/*undef is the only way to leave y out.  Anything else that is not an array
 	ref used to be taken for "no y" as well, so cor(\@x, 'spearman') -- the
 	method in y's slot -- returned 1 rather than complaining.*/
@@ -47634,17 +47700,29 @@ SV* cor(...)
 	AV*y_av = has_y ? (AV*)sv_hold(aTHX_ SvRV(y_sv)) : NULL;
 	size_t ny = has_y ? av_len(y_av) + 1 : 0;
 
-	bool y_is_matrix = 0;
-	if (has_y && ny > 0) {
-		SV**fp = av_fetch(y_av, 0, 0);
-		if (fp && SvROK(*fp) && SvTYPE(SvRV(*fp)) == SVt_PVAV)
-			y_is_matrix = 1;
-	}
+	/*Whether each is a flat vector or a matrix (AoA).  Both arrays are held and
+	measured by now, since reading an element can run perl code.*/
+	NV x_first = NV_NAN, y_first = NV_NAN;
+	bool x_bad_ref = FALSE; // TRUE = element 0 is a reference, but not to a row
+	AV *x_row0 = cor_first(aTHX_ x_av, &x_first, &x_bad_ref); // no restrict: perl-managed
+	AV *y_row0 = ny > 0 ? cor_first(aTHX_ y_av, &y_first, NULL) : NULL;
+	const bool x_is_matrix = cBOOL(x_row0), y_is_matrix = cBOOL(y_row0);
 
 	CODE:
 	if (!x_is_matrix && !y_is_matrix) {// Branch 1: both inputs are flat vectors  →  scalar result
 		if (!has_y) {
  // cor(vector) == 1 by definition
+			/*A reference among the values is a matrix gone wrong: an array of
+			hashes, or rows after an undef, came back as 1 up to 0.3507.*/
+			for (size_t i = 0; i < nx; i++) {
+				if (i > 0) {
+					SV *e = av_slow_at(aTHX_ x_av, (SSize_t)i);
+					x_bad_ref = cBOOL(e && SvROK(e) && !SvAMAGIC(e));
+				}
+				if (x_bad_ref)
+					croak("cor: x must be a vector of numbers or a matrix (array ref of "
+					      "array refs), but element %" UVuf " is a reference", (UV)i);
+			}
 			RETVAL = newSVnv(1.0);
 		} else {
 			if (nx != ny)
@@ -47664,8 +47742,9 @@ SV* cor(...)
 	direct AvARRAY() walk.  nv_all_equal() stops at the first pair
 	that differs, so that sweep is two elements long on any column
 	that actually varies. */
-			av_extract_or_nan(aTHX_ x_av, (SSize_t)nx, xd);
-			av_extract_or_nan(aTHX_ y_av, (SSize_t)ny, yd);
+			xd[0] = x_first; yd[0] = y_first; //read once, by cor_first()
+			av_extract_from(aTHX_ x_av, 1, (SSize_t)nx, xd);
+			av_extract_from(aTHX_ y_av, 1, (SSize_t)ny, yd);
 			const bool x_sd0 = nv_all_equal(xd, nx);
 			const bool y_sd0 = nv_all_equal(yd, ny);
 			if (x_sd0 || y_sd0) {
@@ -47685,10 +47764,7 @@ SV* cor(...)
 		if (has_y && !y_is_matrix)
 			croak("cor: y must be a matrix (array ref of array refs) "
 				   "when x is a matrix");
-		SV**xr0 = av_fetch(x_av, 0, 0);
-		if (!xr0 || !SvROK(*xr0) || SvTYPE(SvRV(*xr0)) != SVt_PVAV)
-			croak("cor: each row of x must be an ARRAY reference");
-		size_t ncols_x = av_len((AV*)SvRV(*xr0)) + 1;
+		size_t ncols_x = av_len(x_row0) + 1;
 		if (ncols_x == 0) croak("cor: x matrix has zero columns");
 		size_t nrows   = nx; //observations
 		/*Before the zero-variance checks below, which a single row always
@@ -47709,12 +47785,10 @@ SV* cor(...)
 		row AVs it resolves instead of throwing them away, so the extraction
 		below does not have to fetch them again -- once per row here against
 		once per (row, column) cell before.*/
+		AV *held = rows_holder(aTHX); //every row, for as long as the call runs
 		Newx(xrows, nrows, AV*); SAVEFREEPV(xrows);
 		for (size_t i = 0; i < nrows; i++) {
-			SV**rv = av_fetch(x_av, i, 0);
-			if (!rv || !*rv || !SvROK(*rv) || SvTYPE(SvRV(*rv)) != SVt_PVAV)
-				croak("cor: x row %" UVuf " is not an array ref", (UV)i);
-			xrows[i] = (AV*)SvRV(*rv);
+			xrows[i] = i ? cor_row_at(aTHX_ x_av, i, held, "x") : x_row0;
 			/*A short row used to read as NaN cells and a long row's extra cells
 			were ignored; prcomp() and scale() refuse unequal lengths.*/
 			if ((size_t)(av_len(xrows[i]) + 1) != ncols_x)
@@ -47727,12 +47801,8 @@ SV* cor(...)
 			if (ny != nrows)
 				croak("cor: x and y must have the same number of rows (%" UVuf " vs %" UVuf ")", (UV)nrows, (UV)ny);
 			Newx(yrows, nrows, AV*); SAVEFREEPV(yrows);
-			for (size_t i = 0; i < nrows; i++) {
-				SV**rv = av_fetch(y_av, i, 0);
-				if (!rv || !*rv || !SvROK(*rv) || SvTYPE(SvRV(*rv)) != SVt_PVAV)
-					croak("cor: y row %" UVuf " is not an array ref", (UV)i);
-				yrows[i] = (AV*)SvRV(*rv);
-			}
+			for (size_t i = 0; i < nrows; i++)
+				yrows[i] = i ? cor_row_at(aTHX_ y_av, i, held, "y") : y_row0;
 			ncols_y = av_len(yrows[0]) + 1;
 			if (ncols_y == 0) croak("cor: y matrix has zero columns");
 			for (size_t i = 1; i < nrows; i++)
@@ -47748,8 +47818,6 @@ SV* cor(...)
  // -- extract x columns
 		Newx(col_x, ncols_x, NV*); SAVEFREEPV(col_x);
 		for (size_t j = 0; j < ncols_x; j++) { Newx(col_x[j], nrows, NV); SAVEFREEPV(col_x[j]); }
-		(void)row_keep(aTHX_ (SV *const *)xrows, nrows);
-		if (yrows) (void)row_keep(aTHX_ (SV *const *)yrows, nrows);
 		cor_extract_cols(aTHX_ xrows, nrows, col_x, ncols_x, rowbuf);
 		for (size_t j = 0; j < ncols_x; j++)
 			if (nv_all_equal(col_x[j], nrows))

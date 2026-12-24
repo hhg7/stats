@@ -9742,7 +9742,8 @@ missing value, as in R.
 
 Two cases differ from R on purpose. A column with no variance croaks (R
 returns C<NA> with a warning), as does a matrix with fewer than two rows; and
-C<cor(\@x)> on a single vector returns 1, where R requires a C<y>.
+C<cor(\@x)> on a single vector returns 1, where R requires a C<y>. That vector may
+not hold references: an array of hashes croaks, so turn it into rows first.
 
 =head2 cor_test
 

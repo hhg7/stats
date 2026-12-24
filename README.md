@@ -2103,7 +2103,8 @@ missing value, as in R.
 
 Two cases differ from R on purpose. A column with no variance croaks (R
 returns `NA` with a warning), as does a matrix with fewer than two rows; and
-`cor(\@x)` on a single vector returns 1, where R requires a `y`.
+`cor(\@x)` on a single vector returns 1, where R requires a `y`. That vector may
+not hold references: an array of hashes croaks, so turn it into rows first.
 
 ## cor_test
 

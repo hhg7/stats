@@ -2,6 +2,38 @@ Revision history for Stats-LikeR
 
 0.3508 2026-12-19 CST
 
+ [cor(): answers past 1, overflow, tied matrices and arrays of hashes]
+
+ - Pearson's r could come back just above 1 or below -1: about one exactly
+   linear pair in five gave 1.0000000000000002 or more, up to 6.7e-16 past
+   1, so sqrt(1 - r**2) was NaN. It is now held to [-1, 1], as in R.
+ - A column of very large numbers, whose sum or whose distance from its
+   mean overflows, gave NaN: cor([1.7e308, 1.6e308, 1.5e308, 1e308], [1,
+   2, 4, 3]) is -0.498, as in R.
+ - A tied array of rows was taken for a vector: cor(\@tied) returned 1
+   instead of the matrix. A tied element holding a row was read as the row
+   it held before it was tied, for a wrong answer. A tied scalar holding
+   x, y or the method is now FETCHed as well.
+ - cor() of an array of hashes, or of rows after an undef, returned 1, as
+   it does for a single vector. Without a y, a reference among the values
+   now croaks.
+   A mutation analysis found these.
+
+ [cor_test() and cov() of very large and very small values]
+
+ - cor_test() with the default Pearson method gave estimate 0 with p = 1
+   for values around 1e160 and above, whatever the data, and NaN for
+   values around 1e-170. It now takes the estimate from cor()'s own
+   arithmetic, so the two agree to the last bit. That is also closer for
+   values far from 0 beside their spread: at 1e9 with a spread of 0.02
+   the estimate was off by up to 1e-5, and is now right to 3e-16.
+ - cov() gave NaN when a sum, a deviation or a product overflowed on the
+   way to a covariance that does not: cov([1.7e308, 1.6e308, 1.5e308,
+   1e308], [1, 2, 4, 3]) is -2e307, as in R. One past the largest number
+   is Inf or -Inf.
+ - A tied scalar holding x, y, the method or an option is now FETCHed by
+   both.
+
  [power_t_test(): wrong powers and roots]
 
  - A tol looser than the default could return the end of the search
@@ -355,6 +387,16 @@ Revision history for Stats-LikeR
 
  [Tests]
 
+ - Tests from a mutation run on cor() (1058 mutants, 1032 of which
+   compile): t/cor.edges.R.t covers the fixes above, means that a
+   floating-point number cannot hold, the sorts' heapsort (its input comes
+   from t/cor.edges.killer.pl), rows that change length while they are
+   read, and the refusals no test reached. The 158 mutants left change no
+   answer beyond rounding, or only memory use or speed.
+ - t/cor_test.cov.edges.R.t covers the cor_test() and cov() fixes above,
+   and what a mutation run on both (626 mutants) found no test for: cov()
+   by Spearman, limits at a perfect correlation, the largest n with an
+   exact Spearman p-value, and the messages for bad input.
  - t/anova_fits.R.t has the five dispersion cases above, frozen from R
    4.6.2. Its comparison took every expected value below 1e-12 as zero,
    so a wrong p-value that small always passed; only a near-zero deviance
