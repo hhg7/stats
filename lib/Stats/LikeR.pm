@@ -20632,4 +20632,4 @@ This software is free.  It is licensed under the same terms as Perl itself
 
 =head1 Thanks
 
-A lot of this work used Claude AI, which was paid for by the University of Idaho's IMCI
+A lot of this work used Claude AI, which was paid for by the University of Idaho's IMCI, as well as Kimi3.1Pro also from the University of Idaho.

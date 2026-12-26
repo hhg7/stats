@@ -81,3 +81,6 @@ __pycache__/
 # No test reads them, they are megabytes each, and t/ builds its .xlsx fixtures
 # at run time.
 /*.xlsx
+
+# The Kimi review script, and the .txt and .json reports it writes beside itself.
+/likerr.kimi3.1pro.*
