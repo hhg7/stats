@@ -1,5 +1,59 @@
 Revision history for Stats-LikeR
 
+0.3509 2026-12-26 CST
+
+ [fisher_test(): r x c p-values no longer depend on the C library's lgamma()]
+
+ - t/fisher_test.edges.R.exact.t failed 1 of 120 subtests (35) on
+   OmniOS perl 5.18.3 (one CPAN Testers report of 0.3508). The p-value of
+   a table larger than 2x2 is summed from log factorials, which came from
+   the platform's lgamma(). illumos's is less accurate than glibc's, and
+   the p-value was 1.1e-12 off, past the test's 1e-12. The module was at
+   fault: the log factorials are now sums of log(), and the tolerance is
+   unchanged. A table with a total of 1e6 also takes 18 ms where it took
+   32.
+
+ [binom_test(): n from $1 or a tied scalar, and bounds at a high conf_level]
+
+ - binom_test($1, $2) croaked that n was missing, because n was tested
+   before its value was fetched. So did a tied n, and a tied scalar
+   holding [successes, failures] was "not a number".
+ - The upper confidence bound was wrong at a conf_level very near 1: up to
+   6e-8 off at 1 - 1e-10 and 0.4% off at 1 - 1e-15, and at 1 - 2**-53 the
+   two-sided one was 1. It is now solved for in the tail it leaves out,
+   and is right to 2e-14 at any level. R's own two-sided bounds have the
+   same fault. A one-sided bound at a conf_level near 0 lost digits the
+   same way: 6e-9 off at 1e-10, and the upper one was 0 below 1e-17.
+ - An alternative could be freed or rewritten by the overloaded conversion
+   of an option after it. The call then gave the two-sided p-value and
+   read freed memory for the alternative.
+ - An n that is undef or not a number is reported as that, not as missing.
+   A mutation analysis found these.
+
+ [Counts may be objects, such as a Math::BigInt]
+
+ - binom_test(), chisq_test(), cmh_test(), epi_2x2() and fisher_test() read
+   an object that overloads its numeric value as that number. They called
+   it "not a number", while sum() and pbinom() took it. binom_test()
+   keeps an integer past 2**53 exact, and chisq_test() takes such objects
+   in p as well. What an object converts to must be a number, as any other
+   value must.
+ - In a one-way hash given to chisq_test(), a hash-based object that
+   overloads 0+ is a count, not a row.
+
+ [Data whose FETCH changes the call's other arguments]
+
+ - t_test(), cor_test(), var_test(), fisher_test() and prop_test() gave
+   the two-sided p-value for alternative => 'less' or 'greater', with no
+   error, when reading a tied value ran code that changed or freed the
+   variable holding the alternative. ks_test() and wilcox_test() reported
+   the wrong alternative and cor_test() the wrong method, beside the right
+   p-value. power_t_test() refused its alternative or type when an
+   overloaded number did it. Each now copies the string as it reads its
+   arguments.
+ - A paired t_test() read freed memory when the FETCH of one sample's value
+   emptied the other sample, and could take an unrelated number for data.
+
 0.3508 2026-12-19 CST
 
  [cor(): answers past 1, overflow, tied matrices and arrays of hashes]

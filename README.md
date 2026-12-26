@@ -1282,16 +1282,17 @@ you have wins and losses instead of wins and a total.
 
 Every count must be a whole number (to within 1e-7, as in R) that is not
 negative. A count held as an integer, or spelled as one in a string, is read
-exactly at any size, so odd counts in [2**52, 2**53) and counts past 2**53 are
+exactly at any size, so odd counts in [2\*\*52, 2\*\*53) and counts past 2\*\*53 are
 neither refused nor rounded on a double perl; only a non-integer number takes
-the floating-point route. `NaN`, an infinity, `undef` or a string that is not a number croaks, as R's `binom.test`
-stops on them. So does a count, or a successes + failures sum, of perl's `IV_MAX`
-or more: 9223372036854775807 on a 64-bit perl, 2147483647 on a perl with 32-bit
+the floating-point route. `NaN`, an infinity, `undef` or a string that is not a
+number croaks, as R's `binom.test` stops on them. An object that overloads its
+numeric value, such as a `Math::BigInt`, is read as that number. A
+count, or a successes + failures sum, of perl's `IV_MAX` or more: 9223372036854775807 on a 64-bit perl, 2147483647 on a perl with 32-bit
 integers. The width of C's `long` does not matter, so Windows has the same limit
 as Linux. The two-sided p-value finds the far boundary of R's tail-counting rule
 by binary search rather than by visiting every index up to `n`, so
 `binom_test(3, 1e18)` returns at once (R tries to allocate 37 GB there), with the
-same answer as R wherever R can run. Above 2**53 a double cannot name every
+same answer as R wherever R can run. Above 2\*\*53 a double cannot name every
 count, so on a perl whose NV is a double the boundary, and with it the two-sided
 p-value, is good to about 1e-7 relative at `n` = 1e18; a long double or
 `__float128` perl is better.
@@ -1426,7 +1427,7 @@ For 2x2 matrices, Yates' Continuity Correction is applied automatically.
 | **1D Hash** | `{ key1 => $v1, key2 => $v2 }` | Chi-squared test for given probabilities |
 | **2D Hash** | `{ row1 => { c1 => $v1, c2 => $v2 } }` | Pearson's Chi-squared test (Yates' correction if 2x2) |
 
-Every entry must be a nonnegative, finite number, and at least one of them must be positive; anything else — an `undef`, a string, a negative count, an infinity — is a fatal error rather than a silent zero, exactly as in R. A 2D array must not be ragged, and every row of a 2D hash must carry the same column keys.
+Every entry must be a nonnegative, finite number, and at least one of them must be positive; anything else — an `undef`, a string, a negative count, an infinity — is a fatal error rather than a silent zero, exactly as in R. An object that overloads its numeric value, such as a `Math::BigInt`, is read as that number, among the counts and in `p`; a hash-based object that overloads `0+` is a count, not a row. A 2D array must not be ragged, and every row of a 2D hash must carry the same column keys.
 
 A table with only one row or only one column is not a contingency table: as in R, it collapses to its cells and the goodness-of-fit test is run on them. So `[[10, 20, 30]]` and `[10, 20, 30]` give the same test, with `df = 2` — not the vacuous `df = 0`.
 
@@ -1649,7 +1650,8 @@ the common OR), and `k` (number of strata).
 As in R, the continuity correction of 0.5 is applied only when the observed
 count is at least 0.5 away from its expectation, and `method` says whether it
 was ("with" or "without continuity correction"). A cell that is `NaN` or
-infinite is a fatal error, as `NA` is in R, and so is a stratum whose total is
+infinite is a fatal error, as `NA` is in R (an object that overloads its numeric
+value, such as a `Math::BigInt`, is read as that number), and so is a stratum whose total is
 below 2 ("sample size in each stratum must be > 1"). Degenerate tables give what R
 gives: when every stratum has zero variance the statistic and p-value are
 `NaN`, and when no stratum has off-diagonal counts the common odds ratio is
@@ -3360,8 +3362,9 @@ done automatically when a cell is 0). An exposure group with no subjects
 difference and their intervals, `nnt` and that group's risk are `NaN`, as
 epitools' `riskratio()` and `oddsratio()` give; the +0.5 would otherwise report
 a ratio of exactly 1 for `[[0,0],[5,5]]`. Every cell must be a finite,
-non-negative number in either call form; anything else is a fatal error that
-names the cell. Result keys: `odds_ratio`, `risk_ratio`,
+non-negative number in either call form, or an object that overloads its numeric
+value, such as a `Math::BigInt`; anything else is a fatal error that names the
+cell. Result keys: `odds_ratio`, `risk_ratio`,
 `risk_diff` (each with a matching `*_ci`), `risk_exposed`, `risk_unexposed`, and
 `nnt`. For a significance test use [`fisher_test`](#fisher_test) or
 [`chisq_test`](#chisq_test); to adjust across strata use [`cmh_test`](#cmh_test).
@@ -3724,8 +3727,9 @@ For those, use `chisq_test`, or R's `simulate.p.value`.
 
 Cells are read as R's `fisher.test` reads them. A negative, `NaN` or infinite
 cell, an `undef` or a string croaks, as does a count past R's
-`.Machine$integer.max` (2147483647). A count that is not a whole number is
-rounded to the nearest one (halves to even, as R's `round()` does) with R's
+`.Machine$integer.max` (2147483647). An object that overloads its numeric value,
+such as a `Math::BigInt`, is read as that number. A count that is not a whole
+number is rounded to the nearest one (halves to even, as R's `round()` does) with R's
 warning:
 
     fisher_test: 'x' has been rounded to integer: Mean relative difference: 0.1111111
@@ -9422,4 +9426,4 @@ This software is free.  It is licensed under the same terms as Perl itself
 
 # Thanks
 
-A lot of this work used Claude AI, which was paid for by the University of Idaho's IMCI
+A lot of this work used Claude AI, which was paid for by the University of Idaho's IMCI, as well as Kimi3.1Pro also from the University of Idaho.

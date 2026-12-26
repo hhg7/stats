@@ -1172,6 +1172,20 @@ PERL_STATIC_INLINE SV *sv_fetched(pTHX_ SV *sv){
 	return SvGMAGICAL(sv) ? sv_mortalcopy_flags(sv, SV_NOSTEAL) : sv;
 }
 
+/*An option's string, as a copy that lives until the statement that made the
+call is over.
+
+SvPV() lends a pointer into the caller's scalar.  An option such as
+alternative is compared again after the data have been read, and a FETCH or an
+overloaded number among them is perl code that can change or free that scalar.
+Up to 0.3508 t_test(alternative => $alt) then gave the two-sided p-value for
+"less", from freed memory if $alt was undefined.*/
+static const char *sv_opt_str(pTHX_ SV *val) {
+	STRLEN len;
+	const char *s = SvPV(val, len);
+	return SvPVX(sv_2mortal(newSVpvn(s, len)));
+}
+
 PERL_STATIC_INLINE NV nv_arg_at(pTHX_ SV *sv, const char *fname, UV j, UV argi){
 	sv = sv_fetched(aTHX_ sv);
 	if (!sv_is_numeric_arg(aTHX_ sv))
@@ -3165,7 +3179,7 @@ headroom on the sample.  A long double or __float128 build is far better, but
 the limit is the same on every build so that an answer does not depend on the
 perl.  The 2x2 test does not use the network and has no such limit.*/
 #define FT_RXC_TOTAL_MAX 10000000.0
-/*lgamma(k + 1) is tabulated up to this k and called beyond it, so that a
+/*log(k!) is tabulated up to this k, and lgamma(k + 1) called beyond it, so that a
 table with a large total costs no more memory than one with a small one.*/
 #define FT_NET_LF_MAX ((int64_t)1048576)
 
@@ -3189,7 +3203,7 @@ typedef struct {
 typedef struct {
 	size_t r, c; //node length (shorter side), stage count (longer side)
 	const int64_t *R, *C; // both sorted ascending
-	const NV *lf; //lf[k] = lgamma(k + 1) for k <= lfmax
+	const NV *lf; //lf[k] = log(k!) for k <= lfmax
 	int64_t lfmax;
 	const NV *sumlc; //sumlc[s] = sum over columns l >= s of lgamma(C_l + 1)
 	NV T; //threshold on the path sum: log P(obs) + FT_NET_TOL, less the constant
@@ -3570,7 +3584,17 @@ static NV fisher_rxc_pvalue(pTHX_ const int64_t *restrict cells, size_t nrow, si
 	NV *restrict lf = NULL;
 	Newx(lf, N.lfmax + 1, NV);
 	lf[0] = 0.0;
-	for (int64_t k = 1; k <= N.lfmax; k++) lf[k] = nv_lgamma((NV)k + 1.0);
+	/*log(k!) as the compensated running sum of log(1) .. log(k), not lgamma(k + 1):
+	log() is good to about an ulp of a small term in every libm, so each entry is
+	right to about its last bit everywhere, and lgamma() is only as good as the
+	platform's.  illumos's is 0.7 ulp off at k = 324, where glibc's is 0.3, which
+	put 0.3508's p-value for the 3x3 table 28,50,15/50,44,60/27,23,24 1.1e-12
+	off there.*/
+	NV lf_sum = 0.0, lf_comp = 0.0;
+	for (int64_t k = 1; k <= N.lfmax; k++) {
+		nv_two_sum(&lf_sum, &lf_comp, nv_log((NV)k));
+		lf[k] = lf_sum + lf_comp;
+	}
 	N.lf = lf;
 	NV *restrict sumlc = NULL;
 	Newx(sumlc, N.c + 1, NV);
@@ -3706,9 +3730,40 @@ typedef struct {
 	size_t nchanged;
 } ft_round_t;
 
+/*The number an object stands for: what its numeric conversion returns, or the
+string one where that is all it overloads, as perl converts it.  Anything else
+comes back as it is, and so does a reference that converts to nothing.  The
+caller has run the get magic and tests the result with looks_like_number(), so
+an object that reads as "abc" is refused as the string is.
+
+For the count tables: fisher_test(), chisq_test(), epi_2x2(), cmh_test() and
+binom_test() refused every object up to 0.3508.  The converted value is
+returned, not an NV, so that an integer past 2**53 stays exact.  The method is
+perl code and may free the container of sv, which is not read again here.*/
+static SV *sv_num_value(pTHX_ SV *sv) { // no restrict: perl-managed
+	while (SvROK(sv) && SvAMAGIC(sv)) {
+		SV *n = amagic_call(sv, &PL_sv_undef, numer_amg, AMGf_noright | AMGf_unary);
+		if (!n || (SvROK(n) && SvRV(n) == SvRV(sv))) break; //no conversion, or one that returns the object
+		sv = n;
+	}
+	return sv;
+}
+/*Whether sv is an object whose class overloads 0+ itself, so that a hash-based
+one (a Math::BigInt) is a number and not a row of a table.  A row object that
+only overloads "" is still a row.  overload.pm stores the method as "(0+".*/
+static bool sv_is_num_object(pTHX_ SV *sv) { // no restrict: perl-managed
+	return SvROK(sv) && SvAMAGIC(sv)
+	    && gv_fetchmeth(SvSTASH(SvRV(sv)), "(0+", 3, -1) != NULL; // -1 = do not cache a glob in the class
+}
+//The container of a table or of one of its rows, held until the call returns: a cell's conversion or FETCH may drop the last reference
+static SV *sv_held(pTHX_ SV *sv) { // no restrict: perl-managed
+	return sv_2mortal(SvREFCNT_inc_simple_NN(sv));
+}
+
 static int64_t ft_cell(pTHX_ SV *sv, const char *what, ft_round_t *restrict rd) { // sv: no restrict, perl-managed
 	if (sv) SvGETMAGIC(sv); //once: a tied cell is a placeholder until fetched, and SvNV() would FETCH again
 	if (!sv || !SvOK(sv)) croak("fisher_test: %s is undef", what);
+	sv = sv_num_value(aTHX_ sv);
 	if (!sv_lln_nomg(aTHX_ sv)) croak("fisher_test: %s is not a number", what);
 	NV v = SvNV_nomg(sv);
 	if (nv_isnan(v) || v < 0.0)
@@ -3796,7 +3851,7 @@ static NV ct_cell(pTHX_ SV *sv, const char *pat, ...) {
 	short int why = -1; //-1 = fine, else as ct_croak_cell()
 	NV v = 0.0;
 	if (!sv || !SvOK(sv)) why = 0;
-	else if (!looks_like_number(sv)) why = 1;
+	else if (!sv_lln_nomg(aTHX_ (sv = sv_num_value(aTHX_ sv)))) why = 1;
 	else {
 		v = SvNV_nomg(sv);
 		if (!nv_isfinite(v) || v < 0.0) why = 2;
@@ -3814,7 +3869,7 @@ static NV ct_prob(pTHX_ SV *sv, const char *pat, ...) {
 	if (sv) SvGETMAGIC(sv); //as ct_cell()
 	short int why = -1; //-1 = fine, 0 = undef, 1 = not a number
 	if (!sv || !SvOK(sv)) why = 0;
-	else if (!looks_like_number(sv)) why = 1;
+	else if (!sv_lln_nomg(aTHX_ (sv = sv_num_value(aTHX_ sv)))) why = 1;
 	if (why >= 0) {
 		va_list ap;
 		va_start(ap, pat);
@@ -24802,8 +24857,17 @@ static NV bt_pbinom_lt(UV k, UV n, NV p) {
 	return bt_pbinom_le(k - 1, n, p);
 }
 
-/*Inverse regularized incomplete beta (R's qbeta): incbeta is monotone in x,
-so safeguarded bisection converges to full double precision.
+/*Inverse regularized incomplete beta (R's qbeta): the x with I_x(a, b) = alpha,
+where calpha is 1 - alpha as the caller holds it.  incbeta is monotone in x, so
+safeguarded bisection converges to full double precision.
+
+The search matches the smaller of alpha and calpha against the tail that it is.
+Up to 0.3508 it always matched I_x(a, b) to alpha, which for the upper
+Clopper-Pearson bound is 1 - (1 - conf_level)/2.  At a conf_level near 1 that
+number has rounded, and so has an I_x that close to 1: the bound for 0 of 1917
+at 1 - 1.2e-15 was 0.4% off, and the one for 6 of 10 at 1 - 2**-53 was 1.  R's
+qbeta() resolves the tail, but binom.test() hands it the rounded 1 - alpha, so
+its two-sided bounds there are 0.2% off and 1 as well.
 
 The stopping rule has to be relative, not absolute.  A Clopper-Pearson bound
 is routinely far below 1 -- x = 1 success in n = 1e9 trials puts the lower
@@ -24814,27 +24878,31 @@ adjacent doubles (the guard also terminates the walk down to a denormal
 root, which no fixed iteration count would reach).  While lo is still 0 the
 bracket halves geometrically, so a root k orders of magnitude below 1 is
 reached in ~3.3k steps and then refined in ~53 more.*/
-static NV bt_qbeta(NV alpha, NV a, NV b) {
+static NV bt_qbeta(NV alpha, NV calpha, NV a, NV b) {
 	if (alpha <= 0.0) return 0.0;
-	if (alpha >= 1.0) return 1.0;
+	if (calpha <= 0.0) return 1.0;
+	const bool lower = alpha <= calpha; // TRUE = match I_x(a, b) to alpha, FALSE = its complement to calpha
 	NV lo = 0.0, hi = 1.0, mid;
 	for (unsigned short i = 0; i < 1200; i++) {
 		mid = 0.5 * (lo + hi);
 		if (!(mid > lo && mid < hi)) break; //lo and hi are neighbours
-		if (incbeta(a, b, mid) < alpha) lo = mid; else hi = mid;
+		const bool below = lower ? incbeta(a, b, mid) < alpha
+		                         : incbeta_xy(b, a, 1.0 - mid, mid) > calpha;
+		if (below) lo = mid; else hi = mid;
 		if (hi - lo <= NV_EPSILON * hi) break; //one ulp of where the root sits
 	}
 	return 0.5 * (lo + hi);
 }
 
-//Clopper-Pearson endpoints (R's p.L / p.U)
-static NV bt_pL(NV alpha, UV x, UV n) {
+/*Clopper-Pearson endpoints (R's p.L / p.U): alpha is the tail left outside the
+bound and level is 1 - alpha.*/
+static NV bt_pL(NV alpha, NV level, UV x, UV n) {
 	if (x == 0) return 0.0;
-	return bt_qbeta(alpha, (NV)x, (NV)(n - x) + 1.0);
+	return bt_qbeta(alpha, level, (NV)x, (NV)(n - x) + 1.0);
 }
-static NV bt_pU(NV alpha, UV x, UV n) {
+static NV bt_pU(NV alpha, NV level, UV x, UV n) {
 	if (x == n) return 1.0;
-	return bt_qbeta(1.0 - alpha, (NV)x + 1.0, (NV)(n - x));
+	return bt_qbeta(level, alpha, (NV)x + 1.0, (NV)(n - x));
 }
 
 /*Validate one count argument: a nonnegative integer, within 1e-7 as R's
@@ -24852,8 +24920,18 @@ every index up to n; it is now a binary search (see binom_test()), so n may be
 anything an IV holds -- 1e18 included -- and the count is a UV whatever the
 width of long.*/
 static UV bt_check_count(pTHX_ SV *sv, const char *what) { // no restrict: perl-managed
-	if (sv) SvGETMAGIC(sv); //once: a tied element is a placeholder until fetched, and SvNV() would FETCH again
+	if (sv && SvGMAGICAL(sv)) {
+	/*FETCHed once, into a copy without the magic: a tied element is a
+	placeholder until then.  The element is held because its FETCH may empty
+	the array it is in.*/
+		SV *tmp = sv_newmortal();
+		sv_2mortal(SvREFCNT_inc_simple_NN(sv));
+		SvGETMAGIC(sv);
+		sv_setsv_nomg(tmp, sv);
+		sv = tmp;
+	}
 	if (!sv || !SvOK(sv)) usage_croak(aTHX_ "binom_test", "%s is undef", what);
+	sv = sv_num_value(aTHX_ sv);
 	if (!sv_lln_nomg(aTHX_ sv)) usage_croak(aTHX_ "binom_test", "%s is not a number", what);
 	/*An integer SV is read exactly.  Through SvNV() a double perl rounds every
 	integer past 2**53 (binom_test(9007199254740993, 9007199254740993) came
@@ -24864,7 +24942,10 @@ static UV bt_check_count(pTHX_ SV *sv, const char *what) { // no restrict: perl-
 	string past UV_MAX) takes the NV path below.*/
 	bool exact = FALSE;
 	UV u = 0;
-	if (SvIOK(sv)) {
+	/*perl 5.10 leaves the flags of a value that came from a FETCH private, in a
+	copy too.  A private IOK beside an NV or a string can be a truncated one, so
+	it counts only alone.*/
+	if (SvIOK(sv) || (SvIOKp(sv) && !SvNOKp(sv) && !SvPOKp(sv))) {
 		if (SvIsUV(sv)) {
 			u = SvUVX(sv);
 			exact = TRUE;
@@ -27305,6 +27386,18 @@ static NV *prop_read_vec(pTHX_ SV *sv, size_t *len, const char *what) {
 	return out;
 }
 
+/*One cell of a 2x2 table, for both call forms of epi_2x2() and for cmh_test().
+Reads a number as av_num_at() does, and an object as the number it converts to.*/
+static NV epi_cell(pTHX_ SV *sv, SSize_t i, const char *who, const char *what) { // no restrict: perl-managed
+	if (sv) SvGETMAGIC(sv); //once: a tied cell is undef until fetched
+	if (!sv || !SvOK(sv))
+		croak("%s: %s at index %" IVdf " is undef", who, what, (IV)i);
+	sv = sv_num_value(aTHX_ sv);
+	if (!sv_lln_nomg(aTHX_ sv))
+		croak("%s: %s at index %" IVdf " is not a number", who, what, (IV)i);
+	return SvNV_nomg(sv);
+}
+
 /*epidemiology: parse a 2x2 table from an array ref
 Accepts a flat [a,b,c,d] or a nested [[a,b],[c,d]].  Layout convention
 (rows = exposure/treatment, columns = outcome):
@@ -27315,21 +27408,21 @@ Croaks on a malformed shape or a negative count.*/
 static void epi_read_2x2(pTHX_ SV *sv, const char *who, NV *a, NV *b, NV *c, NV *d) {
 	if (!SvROK(sv) || SvTYPE(SvRV(sv)) != SVt_PVAV)
 		usage_croak(aTHX_ who, "expected a 2x2 table as an array ref [a,b,c,d] or [[a,b],[c,d]]");
-	AV *av = (AV *)SvRV(sv);
+	AV *av = (AV *)sv_held(aTHX_ SvRV(sv));
 	SSize_t top = av_len(av);
 	if (top == 3) { //flat [a,b,c,d]
-		*a = av_num_at(aTHX_ av, 0, who, "cell"); *b = av_num_at(aTHX_ av, 1, who, "cell");
-		*c = av_num_at(aTHX_ av, 2, who, "cell"); *d = av_num_at(aTHX_ av, 3, who, "cell");
+		*a = epi_cell(aTHX_ av_at(aTHX_ av, 0), 0, who, "cell"); *b = epi_cell(aTHX_ av_at(aTHX_ av, 1), 1, who, "cell");
+		*c = epi_cell(aTHX_ av_at(aTHX_ av, 2), 2, who, "cell"); *d = epi_cell(aTHX_ av_at(aTHX_ av, 3), 3, who, "cell");
 	} else if (top == 1) { //nested [[a,b],[c,d]]
 		SV **r0 = av_fetch(av, 0, 0), **r1 = av_fetch(av, 1, 0);
 		if (!r0 || !r1 || !SvROK(*r0) || !SvROK(*r1)
 		    || SvTYPE(SvRV(*r0)) != SVt_PVAV || SvTYPE(SvRV(*r1)) != SVt_PVAV)
 			usage_croak(aTHX_ who, "2-row form must be [[a,b],[c,d]]");
-		AV *ar0 = (AV *)SvRV(*r0), *ar1 = (AV *)SvRV(*r1);
+		AV *ar0 = (AV *)sv_held(aTHX_ SvRV(*r0)), *ar1 = (AV *)sv_held(aTHX_ SvRV(*r1));
 		if (av_len(ar0) != 1 || av_len(ar1) != 1)
 			usage_croak(aTHX_ who, "each row of a 2x2 table needs exactly 2 cells");
-		*a = av_num_at(aTHX_ ar0, 0, who, "row 0 cell"); *b = av_num_at(aTHX_ ar0, 1, who, "row 0 cell");
-		*c = av_num_at(aTHX_ ar1, 0, who, "row 1 cell"); *d = av_num_at(aTHX_ ar1, 1, who, "row 1 cell");
+		*a = epi_cell(aTHX_ av_at(aTHX_ ar0, 0), 0, who, "row 0 cell"); *b = epi_cell(aTHX_ av_at(aTHX_ ar0, 1), 1, who, "row 0 cell");
+		*c = epi_cell(aTHX_ av_at(aTHX_ ar1, 0), 0, who, "row 1 cell"); *d = epi_cell(aTHX_ av_at(aTHX_ ar1, 1), 1, who, "row 1 cell");
 	} else {
 		usage_croak(aTHX_ who, "expected 4 cells (a,b,c,d) or 2 rows of 2 cells");
 	}
@@ -35655,13 +35748,16 @@ CODE:
 	if (items < 1) usage_croak(aTHX_ "binom_test", "the number of successes is required");
 
 	UV x = 0, n = 0;
-	bool have_n = 0;
 	Stack_off_t pos = 1; // index where named args begin
 
-	SV *x_sv = ST(0);
+	/*Before any SvOK() or SvROK() reads an argument.  Up to 0.3508 n was tested
+	un-FETCHed, so binom_test($1, $2) and a tied n croaked that n was missing,
+	and a tied scalar holding [successes, failures] was "not a number".*/
+	args_get_magic(aTHX_ ax, items);
+	SV *x_sv = ST(0); //after args_get_magic(), which replaces it
 	if (SvROK(x_sv) && SvTYPE(SvRV(x_sv)) == SVt_PVAV) {
  //x = [successes, failures]; n is derived
-		AV *xa = (AV *)SvRV(x_sv);
+		AV *xa = (AV *)sv_held(aTHX_ SvRV(x_sv));
 		if (av_len(xa) != 1)
 			usage_croak(aTHX_ "binom_test", "x as an array ref must hold exactly 2 elements "
 			      "(successes, failures)");
@@ -35674,22 +35770,24 @@ CODE:
 			usage_croak(aTHX_ "binom_test", "successes + failures is too large (the limit is %" UVuf ")", (UV)(IV_MAX - 1));
 		x = s;
 		n = s + f;
-		have_n = 1;
 	} else {
  //x = successes (scalar); n must follow positionally
 		x = bt_check_count(aTHX_ x_sv, "x");
-		if (items >= 2 && SvOK(ST(1)) && looks_like_number(ST(1))) {
-			n = bt_check_count(aTHX_ ST(1), "n");
-			have_n = 1;
-			pos = 2;
-		}
+	/*An odd count of arguments with a name in second place is x and its options:
+	n was left out.  Otherwise the second argument is n, and bt_check_count()
+	says what is wrong with it.*/
+		if (items < 2 || (items % 2 == 1 && SvPOKp(ST(1)) && !looks_like_number(ST(1))))
+			usage_croak(aTHX_ "binom_test", "number of trials n is required when x is a scalar");
+		n = bt_check_count(aTHX_ ST(1), "n");
+		pos = 2;
 	}
-	if (!have_n)
-		usage_croak(aTHX_ "binom_test", "number of trials n is required when x is a scalar");
 
 	NV p          = 0.5;
 	NV conf_level = NV_CONF_95;
-	const char *alternative = "two.sided";
+	/*Kept as a number, not as a pointer into the caller's string, which a later
+	option's overloaded conversion may free.*/
+	short int alt = 0; // 0 = two.sided, 1 = less, 2 = greater
+	static const char *const alt_name[] = { "two.sided", "less", "greater" }; //indexed by alt
 
 	for (Stack_off_t i = pos; i < items; i += 2) {
 		if (i + 1 >= items) usage_croak(aTHX_ "binom_test", "odd number of named arguments");
@@ -35704,10 +35802,11 @@ CODE:
 			if (!(conf_level > 0.0 && conf_level < 1.0))
 				usage_croak(aTHX_ "binom_test", "conf_level must be between 0 and 1");
 		} else if (strEQ(key, "alternative")) {
-			alternative = SvPV_nolen(val);
-			if (strNE(alternative, "two.sided") && strNE(alternative, "less") &&
-			    strNE(alternative, "greater"))
-				usage_croak(aTHX_ "binom_test", "alternative must be 'two.sided', 'less' or 'greater'");
+			const char *a = SvOK(val) ? SvPV_nolen(val) : "";
+			if      (strEQ(a, "two.sided")) alt = 0;
+			else if (strEQ(a, "less"))      alt = 1;
+			else if (strEQ(a, "greater"))   alt = 2;
+			else usage_croak(aTHX_ "binom_test", "alternative must be 'two.sided', 'less' or 'greater'");
 		} else {
 			usage_croak(aTHX_ "binom_test", "unknown argument '%s'", key);
 		}
@@ -35716,9 +35815,9 @@ CODE:
 	if (x > n) usage_croak(aTHX_ "binom_test", "number of successes cannot exceed trials");
  // p-value (switch on alternative, as R does)
 	NV PVAL;
-	if (strEQ(alternative, "less")) {
+	if (alt == 1) {
 		PVAL = bt_pbinom_le(x, n, p); // P(X <= x)
-	} else if (strEQ(alternative, "greater")) {
+	} else if (alt == 2) {
 		PVAL = bt_pbinom_ge(x, n, p); // P(X >= x)
 	} else { //two.sided
 		if (p == 0.0) {
@@ -35769,21 +35868,21 @@ CODE:
 	if (PVAL > 1.0) PVAL = 1.0;
  // confidence interval (Clopper-Pearson)
 	NV ci_lo, ci_hi;
-	if (strEQ(alternative, "less")) {
+	if (alt == 1) {
 		ci_lo = 0.0;
-		ci_hi = bt_pU(1.0 - conf_level, x, n);
-	} else if (strEQ(alternative, "greater")) {
-		ci_lo = bt_pL(1.0 - conf_level, x, n);
+		ci_hi = bt_pU(1.0 - conf_level, conf_level, x, n);
+	} else if (alt == 2) {
+		ci_lo = bt_pL(1.0 - conf_level, conf_level, x, n);
 		ci_hi = 1.0;
 	} else {
-		NV a = (1.0 - conf_level) / 2.0;
-		ci_lo = bt_pL(a, x, n);
-		ci_hi = bt_pU(a, x, n);
+		const NV a = (1.0 - conf_level) / 2.0;
+		ci_lo = bt_pL(a, 1.0 - a, x, n);
+		ci_hi = bt_pU(a, 1.0 - a, x, n);
 	}
  // htest-style result
 	HV *ret = newHV();
 	hv_stores(ret, "method",      newSVpv("Exact binomial test", 0));
-	hv_stores(ret, "alternative", newSVpv(alternative, 0));
+	hv_stores(ret, "alternative", newSVpv(alt_name[alt], 0));
 	hv_stores(ret, "statistic",   newSVuv(x)); // number of successes
 	hv_stores(ret, "parameter",   newSVuv(n)); // number of trials
 	hv_stores(ret, "estimate",    newSVnv((NV)x / (NV)n)); //probability of success
@@ -37678,7 +37777,7 @@ CODE:
 			if (!SvOK(val)) exact = -1;
 			else exact = SvTRUE(val) ? 1 : 0;
 		}
-		else if (strEQ(key, "alternative")) alternative = SvPV_nolen(val);
+		else if (strEQ(key, "alternative")) alternative = sv_opt_str(aTHX_ val);
 		else usage_croak(aTHX_ "ks_test", "unknown argument '%s'", key);
 	}
 
@@ -37925,7 +38024,7 @@ CODE:
 			if (!SvOK(val)) exact = -1;
 			else exact = SvTRUE(val) ? 1 : 0;
 		}
-		else if (strEQ(key, "alternative")) alt_str = SvPV_nolen(val);
+		else if (strEQ(key, "alternative")) alt_str = sv_opt_str(aTHX_ val);
 		else if (strEQ(key, "conf_int"))
 			want_cint = SvTRUE(val) ? 1 : 0;
 		else if (strEQ(key, "conf_level"))
@@ -38569,7 +38668,7 @@ CODE:
 	unsigned r = 0, c = 0;
 	bool is_2d = 0;
 	if (input_type == SVt_PVAV) {
-		AV *obs_av = (AV *)SvRV(data_ref);
+		AV *obs_av = (AV *)sv_held(aTHX_ SvRV(data_ref));
 		unsigned n0 = (unsigned)(av_top_index(obs_av) + 1);
 		if (n0 == 0) croak("Empty data structure");
 		SV **first_elem = av_fetch(obs_av, 0, 0);
@@ -38584,7 +38683,7 @@ CODE:
 				SV **row_sv = av_fetch(obs_av, i, 0);
 				if (!row_sv || !SvROK(*row_sv) || SvTYPE(SvRV(*row_sv)) != SVt_PVAV)
 					croak("chisq_test: row %u is not an array reference", i + 1);
-				AV *row_av = (AV *)SvRV(*row_sv);
+				AV *row_av = (AV *)sv_held(aTHX_ SvRV(*row_sv));
 				if ((unsigned)(av_top_index(row_av) + 1) != c)
 					croak("chisq_test: all rows must have the same number of columns (row 1 has %u, row %u has %u)",
 						c, i + 1, (unsigned)(av_top_index(row_av) + 1));
@@ -38600,7 +38699,7 @@ CODE:
 				obs[j] = ct_cell(aTHX_ ct_av_get(aTHX_ obs_av, j), "element [%u]", j);
 		}
 	} else {
-		HV *obs_hv = (HV *)SvRV(data_ref);
+		HV *obs_hv = (HV *)sv_held(aTHX_ SvRV(data_ref));
 		row_keys = (AV *)sv_2mortal((SV *)newAV());
 		col_keys = (AV *)sv_2mortal((SV *)newAV());
 /* Keys are laid out in sorted order, as fisher_test does, so the table --
@@ -38625,7 +38724,8 @@ placeholder that is not yet a reference or a number.*/
 		SV *first_val = first_he ? HeVAL(first_he) : NULL;
 		if (first_val) SvGETMAGIC(first_val);
 
-		if (first_val && SvROK(first_val) && SvTYPE(SvRV(first_val)) == SVt_PVHV) {
+		if (first_val && SvROK(first_val) && SvTYPE(SvRV(first_val)) == SVt_PVHV
+		    && !sv_is_num_object(aTHX_ first_val)) { //a Math::BigInt is a hash, and a cell
 			is_2d = 1;
 /* The column set is taken from the first row and every other row must
   carry exactly it.  Filling a missing key with an implicit zero (as this
@@ -38651,7 +38751,7 @@ placeholder that is not yet a reference or a number.*/
 				if (inner_sv) SvGETMAGIC(inner_sv);
 				if (!inner_sv || !SvROK(inner_sv) || SvTYPE(SvRV(inner_sv)) != SVt_PVHV)
 					croak("chisq_test: row '%s' is not a hash reference", SvPV_nolen(*row_key_sv));
-				HV *inner_hv = (HV *)SvRV(inner_sv);
+				HV *inner_hv = (HV *)sv_held(aTHX_ SvRV(inner_sv));
 				const size_t inner_n = hv_nkeys(aTHX_ inner_hv);
 				if (inner_n != c)
 					croak("chisq_test: every row must have the same %u column key(s); row '%s' has %" UVuf,
@@ -38705,7 +38805,7 @@ placeholder that is not yet a reference or a number.*/
 		if (p_type == SVt_PVAV) {
 			if (input_type == SVt_PVHV)
 				usage_croak(aTHX_ "chisq_test", "'p' must be a hash reference keyed like 'x' when 'x' is a hash reference");
-			AV *p_av = (AV *)SvRV(p_sv);
+			AV *p_av = (AV *)sv_held(aTHX_ SvRV(p_sv));
 			if ((unsigned)(av_top_index(p_av) + 1) != k)
 				croak("chisq_test: 'x' and 'p' must have the same number of elements");
 			for (unsigned j = 0; j < k; j++)
@@ -38715,7 +38815,7 @@ placeholder that is not yet a reference or a number.*/
 				usage_croak(aTHX_ "chisq_test", "'p' must be an array reference when 'x' is an array reference");
  // for a collapsed 1 x k or k x 1 hash the cells are named by whichever axis is not 1
 			AV *key_av = (is_2d && c == 1) ? row_keys : col_keys;
-			HV *p_hv = (HV *)SvRV(p_sv);
+			HV *p_hv = (HV *)sv_held(aTHX_ SvRV(p_sv));
 			if (hv_nkeys(aTHX_ p_hv) != k)
 				croak("chisq_test: 'x' and 'p' must have the same number of elements");
 			for (unsigned j = 0; j < k; j++) {
@@ -43311,8 +43411,8 @@ CODE:
 		SV *val = ST(i + 1);
 		if      (!positional && strEQ(key, "x")) x_ref = val;
 		else if (!positional && strEQ(key, "y")) y_ref = val;
-		else if (strEQ(key, "alternative")) alternative = SvPV_nolen(val);
-		else if (strEQ(key, "method"))      method = SvPV_nolen(val);
+		else if (strEQ(key, "alternative")) alternative = sv_opt_str(aTHX_ val);
+		else if (strEQ(key, "method"))      method = sv_opt_str(aTHX_ val);
 		else if (strEQ(key, "exact"))       exact_sv = val;
 		else if (strEQ(key, "conf_level")) conf_level = sv_num_opt(aTHX_ val, "cor_test", "conf_level");
 		else if (strEQ(key, "continuity"))  continuity = SvTRUE(val);
@@ -44983,7 +45083,7 @@ SV* t_test(...)
 				var_equal = SvTRUE(val);
 			else if (strEQ(key, "conf_level"))
 				conf_level = t_test_num(aTHX_ val, "conf_level");
-			else if (strEQ(key, "alternative")) alternative = SvPV_nolen(val);
+			else if (strEQ(key, "alternative")) alternative = sv_opt_str(aTHX_ val);
 			else usage_croak(aTHX_ "t_test", "unknown argument '%s'", key);
 		}
 
@@ -45056,13 +45156,15 @@ SV* t_test(...)
 			size_t n = 0;
  //av_at() and the get magic for the reason t_test_collect() gives
 			for (size_t i = 0; i < nx_raw; i++) {
+				/*y's element is taken only once x's has been read: a FETCH on
+				either can empty the other array, and up to 0.3508 both were
+				taken first, so a freed scalar could be read as data.*/
 				SV *xe = av_at(aTHX_ x_av, (SSize_t)i);
+				if (xe) SvGETMAGIC(xe);
+				const NV dx = (xe && SvOK(xe)) ? SvNV_nomg(xe) : NV_NAN;
 				SV *ye = av_at(aTHX_ y_av, (SSize_t)i);
-				if (!xe || !ye) continue;
-				SvGETMAGIC(xe);
-				SvGETMAGIC(ye);
-				if (!SvOK(xe) || !SvOK(ye)) continue;
-				const NV dx = SvNV_nomg(xe), dy = SvNV_nomg(ye);
+				if (ye) SvGETMAGIC(ye);
+				const NV dy = (ye && SvOK(ye)) ? SvNV_nomg(ye) : NV_NAN;
 				if (nv_isnan(dx) || nv_isnan(dy)) continue;
 				buf[n++] = dx - dy;
 			}
@@ -45167,7 +45269,7 @@ PPCODE:
 	for (Stack_off_t i = 2; i < items; i += 2) {
 		const char *key = SvPV_nolen(ST(i)); SV *v = ST(i + 1);
 		if      (strEQ(key, "p"))            p_sv = v;
-		else if (strEQ(key, "alternative"))  alt = SvPV_nolen(v);
+		else if (strEQ(key, "alternative"))  alt = sv_opt_str(aTHX_ v);
 		else if (strEQ(key, "conf_level")) conf_level = sv_num_opt(aTHX_ v, "prop_test", "conf_level");
 		else if (strEQ(key, "correct"))      correct = SvTRUE(v) ? 1 : 0;
 		else usage_croak(aTHX_ "prop_test", "unknown argument '%s'", key);
@@ -45788,7 +45890,7 @@ PPCODE:
 	int correct = 0, opt_start;
 	if (items < 1)
 		usage_croak(aTHX_ "epi_2x2", "no table: give 4 cell counts, or one 2x2 array ref");
-	if (SvROK(ST(0))) {
+	if (SvROK(ST(0)) && (SvTYPE(SvRV(ST(0))) == SVt_PVAV || !SvAMAGIC(ST(0)))) { //an object that is no array is the first cell
 		epi_read_2x2(aTHX_ ST(0), "epi_2x2", &a, &b, &c, &d);
 		opt_start = 1;
 	} else {
@@ -45798,16 +45900,7 @@ PPCODE:
 		read epi_2x2("abc",1,2,3)'s first cell as 0, where [ "abc",1,2,3 ]
 		croaked.*/
 		NV cell[4];
-		for (unsigned short i = 0; i < 4; i++) {
-			SV *sv = ST(i);
-			SvGETMAGIC(sv);
-			if (!SvOK(sv))
-				croak("epi_2x2: cell at index %u is undef", (unsigned)i);
-			sv = sv_fetched(aTHX_ sv);
-			if (!sv_is_numeric_arg(aTHX_ sv))
-				croak("epi_2x2: cell at index %u is not a number", (unsigned)i);
-			cell[i] = SvNV(sv);
-		}
+		for (unsigned short i = 0; i < 4; i++) cell[i] = epi_cell(aTHX_ ST(i), i, "epi_2x2", "cell");
 		a = cell[0]; b = cell[1]; c = cell[2]; d = cell[3];
 		epi_check_cells(aTHX_ "epi_2x2", a, b, c, d);
 		opt_start = 4;
@@ -45886,7 +45979,7 @@ PPCODE:
 {
 	if (items < 1 || !SvROK(ST(0)) || SvTYPE(SvRV(ST(0))) != SVt_PVAV)
 		usage_croak(aTHX_ "cmh_test", "the first argument must be an array ref of 2x2 strata");
-	AV *strata = (AV *)SvRV(ST(0));
+	AV *strata = (AV *)sv_held(aTHX_ SvRV(ST(0)));
 	SSize_t K = av_len(strata) + 1;
 	if (K < 1) croak("cmh_test: need at least one 2x2 stratum");
 	NV conf_level = NV_CONF_95; int correct = 1;
@@ -49027,7 +49120,7 @@ CODE:
 			if (!(conf_level > 0 && conf_level < 1))
 				usage_croak(aTHX_ "fisher_test", "conf_level must be between 0 and 1");
 		} else if (strEQ(key, "alternative")) {
-			alternative = SvPV_nolen(val);
+			alternative = sv_opt_str(aTHX_ val);
 			if (strNE(alternative, "two.sided") && strNE(alternative, "less") &&
 				 strNE(alternative, "greater"))
 				 usage_croak(aTHX_ "fisher_test", "alternative must be 'two.sided', 'less' or 'greater'");
@@ -49180,8 +49273,8 @@ CODE:
 		else if (strEQ(key, "sd"))          sv_sd = val;
 		else if (strEQ(key, "sig_level")) sv_sig_level = val;
 		else if (strEQ(key, "power"))       sv_power = val;
-		else if (strEQ(key, "type"))        type = SvPV_nolen(val);
-		else if (strEQ(key, "alternative")) alternative = SvPV_nolen(val);
+		else if (strEQ(key, "type"))        type = sv_opt_str(aTHX_ val);
+		else if (strEQ(key, "alternative")) alternative = sv_opt_str(aTHX_ val);
 		else if (strEQ(key, "strict"))      strict = SvTRUE(val);
 		else if (strEQ(key, "tol"))         tol = sv_num_opt(aTHX_ val, "power_t_test", "tol");
 		else usage_croak(aTHX_ "power_t_test", "unknown argument '%s'", key);
@@ -49726,7 +49819,7 @@ CODE:
 		else if (strEQ(key, "y"))           y_sv  = val;
 		else if (strEQ(key, "ratio"))       ratio = sv_num_opt(aTHX_ val, "var_test", "ratio");
 		else if (strEQ(key, "conf_level")) conf_level = sv_num_opt(aTHX_ val, "var_test", "conf_level");
-		else if (strEQ(key, "alternative")) alternative = SvPV_nolen(val);
+		else if (strEQ(key, "alternative")) alternative = sv_opt_str(aTHX_ val);
 		else usage_croak(aTHX_ "var_test", "unknown argument '%s'", key);
 	}
  // Validate required inputs / types

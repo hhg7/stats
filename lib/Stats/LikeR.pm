@@ -3,7 +3,7 @@
 require 5.010001;
 use strict;
 package Stats::LikeR;
-our $VERSION = '0.3508';	# quoted: a bare version ending in 0, such as 0.320, is the number 0.32, which the dist would be named
+our $VERSION = '0.3509';	# quoted: a bare version ending in 0, such as 0.320, is the number 0.32, which the dist would be named
 require XSLoader;
 use warnings FATAL => 'all';
 use Exporter 'import';
@@ -8621,16 +8621,17 @@ you have wins and losses instead of wins and a total.
 
 Every count must be a whole number (to within 1e-7, as in R) that is not
 negative. A count held as an integer, or spelled as one in a string, is read
-exactly at any size, so odd counts in [2*I<52, 2>I<53) and counts past 2>I<< 53 are
+exactly at any size, so odd counts in [2**52, 2**53) and counts past 2**53 are
 neither refused nor rounded on a double perl; only a non-integer number takes
-the floating-point route. C<NaN>, an infinity, C<undef> or a string that is not a number croaks, as R's C<binom.test>
-stops on them. So does a count, or a successes + failures sum, of perl's C<IV_MAX>
-or more: 9223372036854775807 on a 64-bit perl, 2147483647 on a perl with 32-bit
+the floating-point route. C<NaN>, an infinity, C<undef> or a string that is not a
+number croaks, as R's C<binom.test> stops on them. An object that overloads its
+numeric value, such as a C<Math::BigInt>, is read as that number. A
+count, or a successes + failures sum, of perl's C<IV_MAX> or more: 9223372036854775807 on a 64-bit perl, 2147483647 on a perl with 32-bit
 integers. The width of C's C<long> does not matter, so Windows has the same limit
 as Linux. The two-sided p-value finds the far boundary of R's tail-counting rule
 by binary search rather than by visiting every index up to C<n>, so
 C<binom_test(3, 1e18)> returns at once (R tries to allocate 37 GB there), with the
-same answer as R wherever R can run. Above 2 >>*53 a double cannot name every
+same answer as R wherever R can run. Above 2**53 a double cannot name every
 count, so on a perl whose NV is a double the boundary, and with it the two-sided
 p-value, is good to about 1e-7 relative at C<n> = 1e18; a long double or
 C<__float128> perl is better.
@@ -8819,7 +8820,7 @@ For 2x2 matrices, Yates' Continuity Correction is applied automatically.
 
 
 
-Every entry must be a nonnegative, finite number, and at least one of them must be positive; anything else — an C<undef>, a string, a negative count, an infinity — is a fatal error rather than a silent zero, exactly as in R. A 2D array must not be ragged, and every row of a 2D hash must carry the same column keys.
+Every entry must be a nonnegative, finite number, and at least one of them must be positive; anything else — an C<undef>, a string, a negative count, an infinity — is a fatal error rather than a silent zero, exactly as in R. An object that overloads its numeric value, such as a C<Math::BigInt>, is read as that number, among the counts and in C<p>; a hash-based object that overloads C<0+> is a count, not a row. A 2D array must not be ragged, and every row of a 2D hash must carry the same column keys.
 
 A table with only one row or only one column is not a contingency table: as in R, it collapses to its cells and the goodness-of-fit test is run on them. So C<[[10, 20, 30]]> and C<[10, 20, 30]> give the same test, with C<df = 2> — not the vacuous C<df = 0>.
 
@@ -9122,7 +9123,8 @@ the common OR), and C<k> (number of strata).
 As in R, the continuity correction of 0.5 is applied only when the observed
 count is at least 0.5 away from its expectation, and C<method> says whether it
 was ("with" or "without continuity correction"). A cell that is C<NaN> or
-infinite is a fatal error, as C<NA> is in R, and so is a stratum whose total is
+infinite is a fatal error, as C<NA> is in R (an object that overloads its numeric
+value, such as a C<Math::BigInt>, is read as that number), and so is a stratum whose total is
 below 2 ("sample size in each stratum must be > 1"). Degenerate tables give what R
 gives: when every stratum has zero variance the statistic and p-value are
 C<NaN>, and when no stratum has off-diagonal counts the common odds ratio is
@@ -11635,8 +11637,9 @@ done automatically when a cell is 0). An exposure group with no subjects
 difference and their intervals, C<nnt> and that group's risk are C<NaN>, as
 epitools' C<riskratio()> and C<oddsratio()> give; the +0.5 would otherwise report
 a ratio of exactly 1 for C<[[0,0],[5,5]]>. Every cell must be a finite,
-non-negative number in either call form; anything else is a fatal error that
-names the cell. Result keys: C<odds_ratio>, C<risk_ratio>,
+non-negative number in either call form, or an object that overloads its numeric
+value, such as a C<Math::BigInt>; anything else is a fatal error that names the
+cell. Result keys: C<odds_ratio>, C<risk_ratio>,
 C<risk_diff> (each with a matching C<*_ci>), C<risk_exposed>, C<risk_unexposed>, and
 C<nnt>. For a significance test use L<C<fisher_test>|/"fisher_test"> or
 L<C<chisq_test>|/"chisq_test">; to adjust across strata use L<C<cmh_test>|/"cmh_test">.
@@ -12118,8 +12121,9 @@ For those, use C<chisq_test>, or R's C<simulate.p.value>.
 
 Cells are read as R's C<fisher.test> reads them. A negative, C<NaN> or infinite
 cell, an C<undef> or a string croaks, as does a count past R's
-C<.Machine$integer.max> (2147483647). A count that is not a whole number is
-rounded to the nearest one (halves to even, as R's C<round()> does) with R's
+C<.Machine$integer.max> (2147483647). An object that overloads its numeric value,
+such as a C<Math::BigInt>, is read as that number. A count that is not a whole
+number is rounded to the nearest one (halves to even, as R's C<round()> does) with R's
 warning:
 
  fisher_test: 'x' has been rounded to integer: Mean relative difference: 0.1111111
