@@ -628,8 +628,12 @@ call (and the only one that stacks), `anova` is the minimal "give me the
 table" call. Note that both are **Type-I / sequential**, so the order of terms
 of the same degree matters, and both share this module's `pf`, so p-values
 agree with `oneway_test` and the rest of Stats::LikeR. Both read the formula
-with `lm`'s parser and fit it the same way, so any formula one accepts the
-other fits identically.
+with `lm`'s parser and fit it the same way, so any formula both accept they
+fit identically.
+
+`anova` returns the table alone, so a predictor cannot be named `Residuals`: that
+is the table's residual row. Rename the column, or write a numeric one as
+`I(Residuals)`. `aov` has room for one; see its `terms`.
 
 Comparing nested models -- `anova(m1, m2)` in R -- is done by giving `anova`
 two or more formulas, or two or more fitted models; see above.
@@ -800,8 +804,8 @@ interaction), `.`, `- 1`/`0 +` and `offset()`. Factors are coded by R's margin
 rule, so an interaction need not have its main effects: `y ~ a:b` spans every
 cell, `y ~ a + a:b` nests b in a, and `y ~ g + g:x` fits a slope per group.
 Terms are taken in R's order (main effects, then two-way interactions, …),
-and `a:b` and `b:a` are one term, named as R names it. A column of strings is
-a factor with its levels sorted; a column of numbers is a covariate.
+and `a:b` and `b:a` are one term, named as R names it. A column with text in any
+row is a factor with its levels sorted; a column of numbers is a covariate.
 
 It is robust against rank deficiency: a column is aliased when what the
 earlier columns leave of it has a norm below 1e-7 of its own, R's `lm.fit`
@@ -831,11 +835,25 @@ The function returns a single `HashRef` containing the evaluated statistical res
 | Parameter | Type | Default | Description | Example |
 | --- | --- | --- | --- | --- |
 | *(Term Name)* | `HashRef` | `undef` | A nested hash for each term of the model (e.g., `'Group'`, `'N:P'`), containing its ANOVA table statistics. `'Mean Sq'` is omitted for a 0-df (aliased) term, and `'F value'` and `'Pr(>F)'` wherever there are no residual degrees of freedom or the fit is exact (R's `NA`). | `{'Df' => 1, 'Sum Sq' => 14.2, 'Mean Sq' => 14.2, 'F value' => 25.81, 'Pr(>F)' => 0.0004}` |
+| `terms` | `HashRef` | `undef` | The rows of all the terms, by name, without `Residuals`. Each is the same hash as the one at the top of the result. | `{'Group' => {'Df' => 1, 'Sum Sq' => 0.72, …}}` |
 | `Residuals` | `HashRef` | `undef` | A nested hash containing the residual (error) statistics for the fitted model. `'Mean Sq'` is omitted when there are no residual degrees of freedom. | `{'Df' => 10, 'Sum Sq' => 5.5, 'Mean Sq' => 0.55}` |
 | `group_stats` | `HashRef` | `undef` | The response's mean and count in each level of each factor of the model, over the rows the model was fitted on. With one factor -- the stacked form's `Group`, or `y ~ g` -- `mean` and `size` are keyed by level, the shape `oneway_test` returns; with several, by factor and then level. A model with no factor has none, and both are empty. A stacked group with no usable value has size 0 and a `NaN` mean. | `{'mean' => {'A' => 2.1, 'B' => 5.4}, 'size' => {'A' => 10, 'B' => 10}}`, or `{'mean' => {'wool' => {'A' => 31.04, 'B' => 25.26}, 'tension' => {...}}, ...}` |
 | `coefficients` | `HashRef` | `undef` | The coefficients, under treatment contrasts and with R's names (`Intercept`, `woolB`, `woolB:tensionL`). An aliased one is `NaN`, R's `NA`. | `{'Intercept' => 2, 'gB' => 3}` |
 | `fitted_values` | `HashRef` | `undef` | Fitted values, offsets included, keyed by row name: the HoH key, a `row_names` column, or 1..n. Rows dropped for a missing value have none. | `{'1' => 2, '2' => 2}` |
 | `xlevels` | `HashRef` | `undef` | Each factor's levels, sorted, the reference level first; with `family` (`'gaussian'`), what `predict` reads. | `{'g' => ['A', 'B', 'C']}` |
+
+Read the table from `terms` when the column names are not known beforehand. A
+term named `Residuals`, `coefficients`, `family`, `fitted_values`, `group_stats`,
+`terms` or `xlevels` has its row there only, since at the top of the result that
+name is `aov`'s own entry:
+
+    my $res = aov($data, 'yield ~ family');
+    $res->{terms}{family}{'F value'};   # the column family
+    $res->{family};                     # 'gaussian'
+
+    for my $term (sort keys %{ $res->{terms} }) {
+        printf "%s: F = %.4g\n", $term, $res->{terms}{$term}{'F value'};
+    }
 
 The coefficients are steps away from one reference cell, which is the first
 level of each factor in `xlevels`. Because the levels are sorted, R's
@@ -5125,12 +5143,23 @@ because coding both in full would be rank deficient. A bare `y ~ a:b` with
 neither main effect present codes both in full and spans the whole
 cross-classification.
 
+A column is a factor when any of its cells is text, as in R, whichever row holds
+it: `4, 6, 'rotary', 8` has four levels. A cell that is `undef`, blank or `NA` is
+missing in a column of numbers and does not make it a factor. Any other mark for
+a missing value, such as `N/A` or `.`, is text, and turns a column of numbers into
+a factor with a level for each: read the file with
+[`read_table`](#read_table)'s `na_strings`, or make those cells `undef`. In a
+column of text, `NA` is a level.
+
 If your data contains missing numbers (`NA` or `undef`), `lm` handles listwise deletion dynamically to ensure mathematical integrity before fitting. A row whose categorical value is missing is dropped the same way.
 
 The fit factors the design matrix itself (AS 274 Givens rotations, refined by
 one step on the residuals), as R's QR does, rather than solving the normal
 equations, so it loses digits only in proportion to the condition number of X,
-not to its square. Columns are tested left to right, and one is aliased —
+not to its square. A step of iterative refinement follows, and is kept only when
+it does not lengthen the residual. A column of any magnitude can be fitted: one
+whose squares would overflow or underflow is scaled by a power of two first, and
+its coefficient is scaled back. Columns are tested left to right, and one is aliased —
 reported as `NaN`, R's `NA` — when what the columns before it leave of it has a
 norm below 1e-7 of its own: `lm.fit()`'s `tol`. `glm` uses the same fit on each
 iteration's weighted least squares, with `glm.fit()`'s tolerance,
@@ -5156,6 +5185,21 @@ The intercept markers act in order and the last one wins, as in R: `y ~ x - 1 + 
 and `y ~ 0 + x + 1` have an intercept, `y ~ x + 1 - 1` has none. With a
 transformed response `.` leaves out every variable the response mentions:
 `log(y) ~ .` omits `y`, and `I(y + x) ~ .` omits both `y` and `x`.
+
+The response may be arithmetic, with or without `I()`: `y/2 ~ x`, `y - z ~ x`
+and `-y ~ x` are fitted as R fits them. A response that is the name of a column,
+such as `a-b`, is that column.
+
+`.` stands for every column that any row has, and a row that lacks one is
+dropped as a row with a missing value is. A numeric column named `Intercept`
+cannot be a term of its own, because its coefficient would have the name of the
+model's intercept: rename it, write `I(Intercept)`, or leave it out of `.` with
+`- Intercept`.
+
+Two coefficients with one name are an error, because a result is keyed by name:
+with a factor `g` that has a level `b`, `y ~ g + gb` would have two named `gb`.
+Rename the column or the level. `anova` and `vif` report terms and fit such a
+model.
 
 A formula that R refuses is refused here: an operator with no operand
 (`y ~ x +`), two operands with no operator between them (`y ~ x z`), a column
@@ -5215,7 +5259,10 @@ the data has one (a HoH labels rows with its outer keys, which needs no such
 column), and 1-based integers otherwise. Those labels are the keys of
 `fitted_values` and `residuals`, and the row names `predict` returns. A row-name
 column is a label rather than a measurement, so `y ~ .` leaves it out of the
-predictors.
+predictors. Two rows with one name are an error, as R's `data.frame` has it
+("duplicate row.names"), in every function whose result is keyed by row name:
+make the names unique, or take that column out to have the rows numbered. A
+sample drawn with replacement from named rows needs one or the other.
 
 The overall model F test is returned as `fstatistic` (an array ref of `F`,
 numerator df, denominator df) and `f_pvalue`. `f_pvalue` is evaluated in the
@@ -6279,7 +6326,7 @@ fits are put on the response scale with `exp`.
 
 A hashref keyed by row name → prediction, exactly like `lm`/`glm` key
 `fitted_values`: a `row_names` column (or HoH key) if present, otherwise 1-based
-integer labels.
+integer labels. Two rows of `newdata` with one name are an error.
 
     my $m = lm(formula => 'y ~ x + I(x^2)', data => $train);
     my $p = predict($m, { x => [1, 2, 3] });
@@ -6307,15 +6354,28 @@ or `I()` transforms.
 
 ### Good to know
 
-- A prediction comes back as **NaN** when a required term can't be evaluated in
-  the new data (a missing column, or a value that makes the term undefined).
+- A prediction comes back as **NaN** when a term can't be evaluated in its row: a
+  value is `undef`, or makes the term undefined.
+- Every row of an AoH or a HoH must have a key for each factor and each numeric
+  column that is a term by itself or is crossed with a factor. `predict` dies
+  naming the column and the row when a key is absent, whichever row it is; give a
+  missing value as `undef`. A column used only inside a call such as `I(x^2)`, in
+  a product of numeric columns such as `x:z`, or in an offset is not checked, and
+  its absence gives NaN.
+- The columns of a HoA must all have the same length, the ones the model does not
+  use included, as for `lm`. The row-name column may be shorter, and the rows
+  past its end are numbered. A hash with any array in it is a HoA, and its
+  entries that are not arrays are ignored; `predict` dies if one is a column it
+  looks for.
 - **Factors are a limitation.** The fitted object stores only the dummy term
   *names* (e.g. `genderM`), not the underlying factor levels, so `predict`
   cannot re-expand a raw categorical column in new data. Either pass pre-expanded
   0/1 dummy columns whose names match the coefficient names, or extend `lm`/`glm`
   to retain the factor levels.
 - **It dies** on: a model that isn't a hashref or has no `coefficients`; an
-  invalid `type`; or `newdata` that isn't a HoA/HoH hashref or AoH arrayref.
+  invalid `type`; `newdata` that isn't a HoA/HoH hashref or AoH arrayref,
+  whose columns have unequal lengths, or in which a row lacks one of the model's
+  columns, as above.
 
 ## prop_test
 

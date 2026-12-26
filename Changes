@@ -13,6 +13,99 @@ Revision history for Stats-LikeR
    unchanged. A table with a total of 1e6 also takes 18 ms where it took
    32.
 
+ [lm() and glm(): wrong fits on nearly collinear designs, and other fixes]
+
+ - lm() and glm() could return a badly wrong fit, with no warning, when a
+   design was close to collinear, such as a date near 2.46e6 crossed with
+   two other terms on 18 rows. The step of iterative refinement after the
+   fit made the coefficients worse instead of better: a residual sum of
+   squares of 2.93 came out as 1.04e12, and a glm() deviance of 1.8 as
+   2.5e30. The step is now kept only when it does not lengthen the
+   residual. anova() and aov() never had the step.
+ - On a perl with a 32-bit size_t, lm() and glm() segfaulted when rows
+   times columns passed 2**32. They now croak, as do coxph(), glmer(),
+   hurdle(), ivreg(), lmer(), svyglm() and zerotrunc(), which allocated
+   their designs the same way.
+ - A numeric column named Intercept was left out of the model without a
+   word by every function that takes a formula. It is now an error, since
+   its coefficient would have the intercept's name; I(Intercept) fits it.
+   A factor of that name is fitted.
+ - `y ~ .` took its columns from the first row of an array or hash of
+   hashes. A column that row lacked was not in the model, and in a hash of
+   hashes the first row, and so the model, changed from run to run. It now
+   takes the columns of every row. So do the two lookups that shared the
+   fault: a column named `a-b`, and whether a name is characters or bytes.
+ - lm(), glm(), aov() and anova() gave NaN or infinite coefficients for a
+   column of values past about 1e154, or all below 1e-154, whose squares
+   overflow or vanish. R fits such a column, and now they do.
+ - lm(), glm(), aov(), coxph(), glmer(), hurdle(), ivreg(), lmer(),
+   svyglm() and zerotrunc() refused data held in a tied scalar, because
+   its value was not fetched before it was tested.
+ - A response written as arithmetic, such as `y/2 ~ x` or `y-z ~ x`, died
+   with "0 degrees of freedom", and a response column named `a-b` with
+   "object 'a' not found". Both are fitted, as in R.
+   A mutation analysis and a comparison with R on random formulas found
+   these. t/lm.fixes.R.t also covers what the analysis showed no test did.
+
+ [Two coefficients or two rows with one name are now an error]
+
+ - Results are keyed by name, so of two coefficients with one name the
+   later silently replaced the earlier: with a level b in a factor g,
+   `y ~ g + gb` returned one coefficient `gb` for two. lm(), glm(),
+   aov(), coxph(), glmer(), hurdle(), ivreg(), lmer(), svyglm() and
+   zerotrunc() now croak and name both terms. ivreg() also refuses a
+   regressor and an instrument that are different columns with one name,
+   which it took for the same column. anova() and vif() report terms, so
+   they still take such a model.
+ - Two rows with one name in a `row_names`, `_row`, `rownames` or
+   `.rownames` column lost a fitted value, a residual or a prediction the
+   same way. The functions above but coxph(), and predict() for its new
+   data, now croak, as R's data.frame() does. Code that resamples named
+   rows with replacement has to rename them or drop the column.
+
+ [A predictor with text in any row is a factor]
+
+ - Every function that reads a formula took a predictor for numbers or a
+   factor by its first cell with a value. With numbers and text in one
+   column, the order of the rows chose the model without a word, and in a
+   hash of hashes that order changes from run to run. A column is now a
+   factor when any cell is text, as in R, the rows the fit drops
+   included. A blank or "NA" among numbers is a missing number, and no
+   longer makes a factor when it comes first.
+ - So a column of numbers that marks a missing value some other way, such
+   as "N/A" or ".", is a factor now, as in R. When a number came first,
+   those rows were dropped. Read such a file with read_table()'s
+   na_strings.
+
+ [predict(): every row of the new data must have the model's columns]
+
+ - predict() looked for the model's columns in the first row of an array
+   or hash of hashes only. A key missing from the first row was an error,
+   and the same key missing from any other row gave NaN without a word;
+   in a hash of hashes the first row changes from run to run. The error
+   now comes whichever row lacks the key, and names the row. A key whose
+   value is undef is a missing value and gives NaN, as before.
+ - The new data's columns must now have one length, as lm() requires.
+   predict() took the number of rows from whichever entry perl's hash
+   order gave first, so the same call returned more or fewer predictions
+   from run to run. It did so for valid data too: with a row_names column
+   shorter than the others, or an entry that is not an array, such as
+   note => 'text', rows were left out of the result in some runs.
+
+ [aov(): the terms have a hash of their own]
+
+ - aov() keyed the rows of its terms beside its own entries, so a
+   predictor named Residuals, coefficients, family, fitted_values,
+   group_stats or xlevels lost its row to the entry of that name, without
+   a word. The result has a new entry, `terms`, with the row of every term
+   whatever its name. The rows are still at the top as well, except for a
+   term with the name of one of aov()'s own entries, which `terms` now is
+   too. eta_squared() reads `terms`. Code that finds the terms by
+   skipping the entries it knows of has to skip `terms`, or read it.
+ - anova() returns the table alone and still has no such entry, so it now
+   croaks for a predictor named Residuals, whose row its residual row
+   replaced. Comparing two or more models still takes one.
+
  [binom_test(): n from $1 or a tied scalar, and bounds at a high conf_level]
 
  - binom_test($1, $2) croaked that n was missing, because n was tested

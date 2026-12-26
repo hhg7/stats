@@ -5858,14 +5858,18 @@ sub eta_squared {
 	# SS_total below is SS_effect + SS_resid, which is the total only when there
 	# is one effect term.  Up to 0.3217 a two-factor result was answered for
 	# whichever term sorted first, with partial eta-squared reported as eta_sq.
-	my @terms = grep { $_ ne 'Residuals' && ref $aov_res->{$_} eq 'HASH'
-		&& exists $aov_res->{$_}{'Sum Sq'} } sort keys %$aov_res;
+	# aov() has every term's row in {terms}, whatever its name; oneway_test() has
+	# its one row at the top, where a factor named terms has a 'Sum Sq'
+	my $rows = $aov_res;
+	$rows = $aov_res->{terms} if ref $aov_res->{terms} eq 'HASH' && !exists $aov_res->{terms}{'Sum Sq'};
+	my @terms = grep { ($rows != $aov_res || $_ ne 'Residuals') && ref $rows->{$_} eq 'HASH'
+		&& exists $rows->{$_}{'Sum Sq'} } sort keys %$rows;
 	die "eta_squared: could not find an effect term\n" unless @terms;
 	die 'eta_squared: the aov() result has ' . @terms . " effect terms (@terms); "
 	  . "eta_squared() measures a one-way design, which has one\n" if @terms > 1;
 	my $term = $terms[0];
-	my $ss_eff = $aov_res->{$term}{'Sum Sq'};
-	my $df_eff = $aov_res->{$term}{'Df'};
+	my $ss_eff = $rows->{$term}{'Sum Sq'};
+	my $df_eff = $rows->{$term}{'Df'};
 	my $ss_tot = $ss_eff + $ss_resid;
 	return {
 		term            => $term,
@@ -7731,8 +7735,12 @@ call (and the only one that stacks), C<anova> is the minimal "give me the
 table" call. Note that both are B<Type-I / sequential>, so the order of terms
 of the same degree matters, and both share this module's C<pf>, so p-values
 agree with C<oneway_test> and the rest of Stats::LikeR. Both read the formula
-with C<lm>'s parser and fit it the same way, so any formula one accepts the
-other fits identically.
+with C<lm>'s parser and fit it the same way, so any formula both accept they
+fit identically.
+
+C<anova> returns the table alone, so a predictor cannot be named C<Residuals>: that
+is the table's residual row. Rename the column, or write a numeric one as
+C<I(Residuals)>. C<aov> has room for one; see its C<terms>.
 
 Comparing nested models -- C<anova(m1, m2)> in R -- is done by giving C<anova>
 two or more formulas, or two or more fitted models; see above.
@@ -7964,8 +7972,8 @@ interaction), C<.>, C<- 1>/C<0 +> and C<offset()>. Factors are coded by R's marg
 rule, so an interaction need not have its main effects: C<y ~ a:b> spans every
 cell, C<y ~ a + a:b> nests b in a, and C<y ~ g + g:x> fits a slope per group.
 Terms are taken in R's order (main effects, then two-way interactions, …),
-and C<a:b> and C<b:a> are one term, named as R names it. A column of strings is
-a factor with its levels sorted; a column of numbers is a covariate.
+and C<a:b> and C<b:a> are one term, named as R names it. A column with text in any
+row is a factor with its levels sorted; a column of numbers is a covariate.
 
 It is robust against rank deficiency: a column is aliased when what the
 earlier columns leave of it has a norm below 1e-7 of its own, R's C<lm.fit>
@@ -8046,6 +8054,13 @@ The function returns a single C<HashRef> containing the evaluated statistical re
   <td><code>{'Df' =&gt; 1, 'Sum Sq' =&gt; 14.2, 'Mean Sq' =&gt; 14.2, 'F value' =&gt; 25.81, 'Pr(&gt;F)' =&gt; 0.0004}</code></td>
 </tr>
 <tr>
+  <td><code>terms</code></td>
+  <td><code>HashRef</code></td>
+  <td><code>undef</code></td>
+  <td>The rows of all the terms, by name, without <code>Residuals</code>. Each is the same hash as the one at the top of the result.</td>
+  <td><code>{'Group' =&gt; {'Df' =&gt; 1, 'Sum Sq' =&gt; 0.72, …}}</code></td>
+</tr>
+<tr>
   <td><code>Residuals</code></td>
   <td><code>HashRef</code></td>
   <td><code>undef</code></td>
@@ -8086,6 +8101,19 @@ The function returns a single C<HashRef> containing the evaluated statistical re
 =end html
 
 
+
+Read the table from C<terms> when the column names are not known beforehand. A
+term named C<Residuals>, C<coefficients>, C<family>, C<fitted_values>, C<group_stats>,
+C<terms> or C<xlevels> has its row there only, since at the top of the result that
+name is C<aov>'s own entry:
+
+ my $res = aov($data, 'yield ~ family');
+ $res->{terms}{family}{'F value'};   # the column family
+ $res->{family};                     # 'gaussian'
+
+ for my $term (sort keys %{ $res->{terms} }) {
+     printf "%s: F = %.4g\n", $term, $res->{terms}{$term}{'F value'};
+ }
 
 The coefficients are steps away from one reference cell, which is the first
 level of each factor in C<xlevels>. Because the levels are sorted, R's
@@ -14320,12 +14348,23 @@ because coding both in full would be rank deficient. A bare C<y ~ a:b> with
 neither main effect present codes both in full and spans the whole
 cross-classification.
 
+A column is a factor when any of its cells is text, as in R, whichever row holds
+it: C<4, 6, 'rotary', 8> has four levels. A cell that is C<undef>, blank or C<NA> is
+missing in a column of numbers and does not make it a factor. Any other mark for
+a missing value, such as C<N/A> or C<.>, is text, and turns a column of numbers into
+a factor with a level for each: read the file with
+L<C<read_table>|/"read_table">'s C<na_strings>, or make those cells C<undef>. In a
+column of text, C<NA> is a level.
+
 If your data contains missing numbers (C<NA> or C<undef>), C<lm> handles listwise deletion dynamically to ensure mathematical integrity before fitting. A row whose categorical value is missing is dropped the same way.
 
 The fit factors the design matrix itself (AS 274 Givens rotations, refined by
 one step on the residuals), as R's QR does, rather than solving the normal
 equations, so it loses digits only in proportion to the condition number of X,
-not to its square. Columns are tested left to right, and one is aliased —
+not to its square. A step of iterative refinement follows, and is kept only when
+it does not lengthen the residual. A column of any magnitude can be fitted: one
+whose squares would overflow or underflow is scaled by a power of two first, and
+its coefficient is scaled back. Columns are tested left to right, and one is aliased —
 reported as C<NaN>, R's C<NA> — when what the columns before it leave of it has a
 norm below 1e-7 of its own: C<lm.fit()>'s C<tol>. C<glm> uses the same fit on each
 iteration's weighted least squares, with C<glm.fit()>'s tolerance,
@@ -14351,6 +14390,21 @@ The intercept markers act in order and the last one wins, as in R: C<y ~ x - 1 +
 and C<y ~ 0 + x + 1> have an intercept, C<y ~ x + 1 - 1> has none. With a
 transformed response C<.> leaves out every variable the response mentions:
 C<log(y) ~ .> omits C<y>, and C<I(y + x) ~ .> omits both C<y> and C<x>.
+
+The response may be arithmetic, with or without C<I()>: C<y/2 ~ x>, C<y - z ~ x>
+and C<-y ~ x> are fitted as R fits them. A response that is the name of a column,
+such as C<a-b>, is that column.
+
+C<.> stands for every column that any row has, and a row that lacks one is
+dropped as a row with a missing value is. A numeric column named C<Intercept>
+cannot be a term of its own, because its coefficient would have the name of the
+model's intercept: rename it, write C<I(Intercept)>, or leave it out of C<.> with
+C<- Intercept>.
+
+Two coefficients with one name are an error, because a result is keyed by name:
+with a factor C<g> that has a level C<b>, C<y ~ g + gb> would have two named C<gb>.
+Rename the column or the level. C<anova> and C<vif> report terms and fit such a
+model.
 
 A formula that R refuses is refused here: an operator with no operand
 (C<y ~ x +>), two operands with no operator between them (C<y ~ x z>), a column
@@ -14417,7 +14471,10 @@ the data has one (a HoH labels rows with its outer keys, which needs no such
 column), and 1-based integers otherwise. Those labels are the keys of
 C<fitted_values> and C<residuals>, and the row names C<predict> returns. A row-name
 column is a label rather than a measurement, so C<y ~ .> leaves it out of the
-predictors.
+predictors. Two rows with one name are an error, as R's C<data.frame> has it
+("duplicate row.names"), in every function whose result is keyed by row name:
+make the names unique, or take that column out to have the rows numbered. A
+sample drawn with replacement from named rows needs one or the other.
 
 The overall model F test is returned as C<fstatistic> (an array ref of C<F>,
 numerator df, denominator df) and C<f_pvalue>. C<f_pvalue> is evaluated in the
@@ -15978,7 +16035,7 @@ fits are put on the response scale with C<exp>.
 
 A hashref keyed by row name → prediction, exactly like C<lm>/C<glm> key
 C<fitted_values>: a C<row_names> column (or HoH key) if present, otherwise 1-based
-integer labels.
+integer labels. Two rows of C<newdata> with one name are an error.
 
  my $m = lm(formula => 'y ~ x + I(x^2)', data => $train);
  my $p = predict($m, { x => [1, 2, 3] });
@@ -16008,8 +16065,21 @@ or C<I()> transforms.
 
 =over
 
-=item * A prediction comes back as B<NaN> when a required term can't be evaluated in
-the new data (a missing column, or a value that makes the term undefined).
+=item * A prediction comes back as B<NaN> when a term can't be evaluated in its row: a
+value is C<undef>, or makes the term undefined.
+
+=item * Every row of an AoH or a HoH must have a key for each factor and each numeric
+column that is a term by itself or is crossed with a factor. C<predict> dies
+naming the column and the row when a key is absent, whichever row it is; give a
+missing value as C<undef>. A column used only inside a call such as C<I(x^2)>, in
+a product of numeric columns such as C<x:z>, or in an offset is not checked, and
+its absence gives NaN.
+
+=item * The columns of a HoA must all have the same length, the ones the model does not
+use included, as for C<lm>. The row-name column may be shorter, and the rows
+past its end are numbered. A hash with any array in it is a HoA, and its
+entries that are not arrays are ignored; C<predict> dies if one is a column it
+looks for.
 
 =item * B<Factors are a limitation.> The fitted object stores only the dummy term
 I<names> (e.g. C<genderM>), not the underlying factor levels, so C<predict>
@@ -16018,7 +16088,9 @@ cannot re-expand a raw categorical column in new data. Either pass pre-expanded
 to retain the factor levels.
 
 =item * B<It dies> on: a model that isn't a hashref or has no C<coefficients>; an
-invalid C<type>; or C<newdata> that isn't a HoA/HoH hashref or AoH arrayref.
+invalid C<type>; C<newdata> that isn't a HoA/HoH hashref or AoH arrayref,
+whose columns have unequal lengths, or in which a row lacks one of the model's
+columns, as above.
 
 =back
 
