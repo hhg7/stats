@@ -1331,8 +1331,8 @@ matching columns; `remove` returns everything except them. The result is the
 same shape as the input (HoH → HoH, HoA → HoA, AoH → AoH), with cell values
 copied and the original structure left untouched. That includes the position
 of an `each` loop you are part-way through on the data or on one of its rows,
-which carries on where it was. Tied hashes and arrays are accepted anywhere in
-the data.
+which carries on where it was. Tied hashes, arrays and scalars are accepted
+anywhere in the data and the arguments, and each tied value is fetched once.
 
 The selector — the value of `keep` or `remove` — can be given three ways:
 
@@ -1376,7 +1376,8 @@ function name — evaluated once per column. It is called as
 where `$column_values` is an array ref of a copy of **every** cell in the
 column, in row order, with undef standing in for an undef or missing cell.
 With `keep`, columns for which the predicate is true are kept; with `remove`,
-those columns are dropped.
+those columns are dropped. A function of this module, such as `sd`, is not
+given the name, which it would take for data, so it can be the predicate itself.
 
 Two options change what the predicate is given, for functions that cannot take
 undef:
@@ -1387,7 +1388,8 @@ undef:
   predicate is called with three arguments,
   `$predicate->($column_values, $col_values, $column_name)`, and both arrays
   hold only the rows where **both** columns are defined (pairwise complete),
-  so a two-column function such as `cor` can take them directly.
+  so a two-column function such as `cor` can take them directly. `cor` dies on
+  a constant column, so test for one first, as below.
 
 `na` and `against` cannot be given together.
 
@@ -1395,12 +1397,14 @@ undef:
     my $const = cfilter(\%hoa, keep => sub { sd($_[0]) == 0 });   # { z => [0,0,0] }
     # Drop the constant columns instead:
     my $varying = cfilter(\%hoa, remove => sub { sd($_[0]) == 0 }); # { x=>..., y=>... }
+    # The same by function name, since a standard deviation of 0 is false:
+    cfilter(\%hoa, keep => 'sd');                                  # { x=>..., y=>... }
     # A bare function name resolves in Stats::LikeR:: (use a package for your own):
-    cfilter(\%hoa, keep => 'some_predicate');
+    cfilter(\%hoa, keep => 'main::some_predicate');
     # Drop the constant columns of data with gaps: sd() gets only defined cells
     cfilter(\%gappy, remove => sub { sd($_[0]) == 0 }, na => 'omit');
     # Keep the columns strongly correlated with y (y itself included)
-    cfilter(\%hoa, keep => sub { abs(cor($_[0], $_[1])) > 0.9 }, against => 'y');
+    cfilter(\%hoa, keep => sub { sd($_[0]) > 0 && abs(cor($_[0], $_[1])) > 0.9 }, against => 'y');
 
 A bare string is always treated as a **function name**, not a single column
 name, so to keep one column by name use an array ref: `keep => ['x']`.

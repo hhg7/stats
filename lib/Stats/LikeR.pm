@@ -822,6 +822,7 @@ sub _html_fold {
 sub colnames {
 	my ($df) = @_;
 	_usage_error('colnames', 'undefined data in first position') unless defined $df;
+	$df = _untied($df);
 	my $shape = _df_shape($df, 'colnames');
 	my @cols;
 	if ($shape eq 'AoA') {                       # widest row -> 0 .. m-1
@@ -1068,7 +1069,7 @@ sub rename_cols {
 		if $shape eq 'AoA';
 
 	my @present = $shape eq 'HoA' ? keys %$df
-	                              : keys %{ _present_keys($df, $shape) };
+	                              : keys %{ _present_keys(_untied($df), $shape) };
 	my %present = map { $_ => 1 } @present;
 	for my $o (keys %map) {
 		die "rename_cols: column '$o' not found\n" unless $present{$o};
@@ -1240,7 +1241,7 @@ sub _opt_names_defined {
 }
 
 sub h2aoh {
-	my $h = shift;
+	my $h = _untied(shift);
 	_usage_error('h2aoh', 'first argument is undefined') unless defined $h;
 	_usage_error('h2aoh', 'first argument must be a hashref') unless ref($h) eq 'HASH';
 	_usage_error('h2aoh', 'arguments after the hash must be name => value pairs')
@@ -1315,11 +1316,10 @@ sub df2h {
 	my @bad   = sort grep { !$known{$_} } keys %arg;
 	_usage_error('df2h', "unknown argument(s): @bad") if @bad;
 
-	# A tied frame is copied once, as _untied() does, so that deciding its
-	# shape here does not FETCH a row the XS then FETCHes again.  _untied()
-	# itself is not used because it asks ref(), which a blessed frame fails.
-	if ($type eq 'ARRAY') { $df = [ @$df ] if tied @$df }
-	else                  { $df = { %$df } if tied %$df }
+	# A tied frame is copied once, by _untied(), so that deciding its
+	# shape here does not FETCH a row the XS then FETCHes again.  The 1 copies
+	# a blessed frame too.
+	$df = _untied($df, 1);
 
 	# The shape, by _df_shape()'s rules but with reftype().  An array is an
 	# AoA when its first defined element is an array, and is otherwise read as
@@ -1408,18 +1408,7 @@ sub df2h {
 # agg / concat / rbind
 # rbind is a true glob-alias synonym for concat.
 
-# A tied frame, as a plain copy of it; anything else, as it is. Each pass over a
-# tied frame -- _df_shape, _present_keys, the XS read -- FETCHes every row or
-# column again, so a read-only function copies it once, here, and makes its
-# passes over the copy. The copy holds the same row and column references.
-# Only for functions that leave the frame unchanged: one that writes to it
-# must write to the frame it was given.
-sub _untied {
-	my $df = shift;
-	return { %$df } if ref $df eq 'HASH'  && tied %$df;
-	return [ @$df ] if ref $df eq 'ARRAY' && tied @$df;
-	return $df;
-}
+# _untied($df), a plain copy of a tied frame, is in LikeR.xs.
 
 # _df_shape($df [, $caller]) is in LikeR.xs, where its rules are written out.
 
@@ -1648,6 +1637,12 @@ sub map_cell (&) {
 	return bless { code => $code }, 'Stats::LikeR::map_cell';
 }
 
+# Perl's own read of a tied cell leaks a value before 5.18 when the FETCH dies,
+# so there assign() reads cells with _cell(), and concat() and interpolate()
+# copy columns with _push_cells() (both in LikeR.xs). A constant, so that a later
+# perl compiles the plain read and pays nothing.
+use constant OLD_PERL => $] < 5.018;
+
 sub assign {
 	my $df = shift;
 	my $current_sub = (split(/::/,(caller(0))[3]))[-1];
@@ -1656,6 +1651,7 @@ sub assign {
 		unless ref $df;
 	_usage_error($current_sub, 'expected an even list of (name => value) pairs') if @_ % 2;
 
+	my $src = _untied($df);                         # what the frame is read from
 	my $r = ref $df;
 	my $shape;                                      # 'AoH', 'HoA' or 'HoH'
 	if ($r eq 'ARRAY') {
@@ -1672,7 +1668,7 @@ sub assign {
 		# A statement-modifier count runs in 0.013s on 200000 rows, against 0.019s
 		# for the same test written as a loop with if/elsif.
 		my %kind;                                   # ref() of each value => how many
-		$kind{ ref $_ }++ for values %$df;
+		$kind{ ref $_ }++ for values %$src;
 		my $saw_arr = $kind{ARRAY} || 0;
 		my $n_hash  = $kind{HASH}  || 0;
 		die "$current_sub: hashref mixes array and hash values (ambiguous HoA/HoH)"
@@ -1683,12 +1679,17 @@ sub assign {
 		if ($n_hash and @_ and $n_hash != keys %$df) {
 			# Name the first bad row in visiting (sorted) order, as the row loops would.
 			for my $k (sort keys %$df) {
-				die "$current_sub: row '$k' is not a hashref" unless ref $df->{$k} eq 'HASH';
+				die "$current_sub: row '$k' is not a hashref" unless ref $src->{$k} eq 'HASH';
 			}
 		}
 	} else {
 		_usage_error($current_sub, 'data frame must be an arrayref (AoH) or hashref (HoA/HoH)');
 	}
+
+	# The rows of an AoH or HoH are written through their references, never the
+	# frame, so from here on they are read from the copy.
+	my $frame = $df;                                # what the caller gave, and gets back
+	$df = $src if $shape ne 'HoA';
 
 	# Row count. For a HoA it is the longest column; with no column at all yet
 	# (an empty hash) it is undef until the first arrayref value fixes it.
@@ -1699,7 +1700,7 @@ sub assign {
 		@rk = sort keys %$df;
 		$n  = @rk;
 	} else {
-		for my $v (values %$df) {
+		for my $v (values %$src) {
 			next unless ref $v eq 'ARRAY';
 			$n = @$v if not defined $n or @$v > $n;
 		}
@@ -1710,7 +1711,7 @@ sub assign {
 	# applied and the frame half-modified.
 	my %hoa_col;                                    # HoA: columns that exist by each pair
 	if ($shape eq 'HoA') {
-		$hoa_col{$_} = 1 for grep { ref $df->{$_} eq 'ARRAY' } keys %$df;
+		$hoa_col{$_} = 1 for grep { ref $src->{$_} eq 'ARRAY' } keys %$src;
 	}
 	for (my $p = 0; $p < @_; $p += 2) {
 		my ($name, $spec) = @_[$p, $p + 1];
@@ -1779,7 +1780,7 @@ sub assign {
 				my $code = $spec->{code};
 				for my $i (0 .. $n - 1) {
 					my $row = $is_hoh ? $df->{ $rk[$i] } : $df->[$i];
-					$_ = $row->{$name};
+					$_ = OLD_PERL ? _cell($row, $name) : $row->{$name};
 					next unless defined $_;   # undef cells pass through untouched (undef in -> undef out)
 					my $arg = $row;
 					if ($is_hoh) { my $key = $rk[$i]; $code->($arg, $i, $key) }
@@ -1826,7 +1827,7 @@ sub assign {
 				}
 			}
 		}
-		return $df;
+		return $frame;
 	}
 
 	# ----- HoA -----
@@ -1839,15 +1840,16 @@ sub assign {
 	# hands the block copies: aliasing a tied element would alias the proxy SV
 	# FETCH returns, not the element.
 	my $tied = tied(%$df)
-		|| grep { ref $df->{$_} eq 'ARRAY' and tied @{ $df->{$_} } } keys %$df;
+		|| grep { ref $src->{$_} eq 'ARRAY' and tied @{ $src->{$_} } } keys %$src;
 	my $snapshot = sub {
 		my (@akeys, @acols, @skeys, @svals);
-		for my $k (keys %$df) {
-			my $c = $df->{$k};
+		my $now = _untied($df);                     # with the columns of earlier pairs
+		for my $k (keys %$now) {
+			my $c = $now->{$k};
 			if (ref $c eq 'ARRAY') { push @akeys, $k; push @acols, $c }
 			else                   { push @skeys, $k; push @svals, $c }
 		}
-		return (\@akeys, \@acols, \@skeys, \@svals);
+		return (\@akeys, \@acols, \@skeys, \@svals, $now);
 	};
 	while (@_) {
 		my ($name, $spec) = (shift, shift);
@@ -1871,20 +1873,20 @@ sub assign {
 		}
 
 		# The perl loop, for a tied frame only (see $tied above).
-		my ($akeys, $acols, $skeys, $svals) = $snapshot->();
+		my ($akeys, $acols, $skeys, $svals, $now) = $snapshot->();
 		if ($sref eq 'Stats::LikeR::map_cell') {   # in-place per-cell edit; $_ = current cell
 			my $code = $spec->{code};
-			my $tgt  = $df->{$name};
+			my $tgt  = $now->{$name};
 			# The view is built only for the rows the block will see: on a
 			# 64-column frame whose target column is all undef, building it for
 			# every row was the whole cost of the call (0.161s of 0.165s).
 			# It is a fresh hash per row, so that a key the block adds is gone on
 			# the next one.
 			for my $i (0 .. $n - 1) {
-				$_ = $tgt->[$i];
+				$_ = OLD_PERL ? _cell($tgt, $i) : $tgt->[$i];
 				next unless defined $_;   # undef cells pass through untouched (undef in -> undef out)
 				my %view;
-				@view{@$akeys} = map { $_->[$i] } @$acols;
+				@view{@$akeys} = map { OLD_PERL ? _cell($_, $i) : $_->[$i] } @$acols;
 				@view{@$skeys} = @$svals;
 				my $at = $i;              # the block's own: $i says where to store
 				$code->(\%view, $at);
@@ -1896,7 +1898,7 @@ sub assign {
 		# A fresh hash every row here too: a plain coderef may keep the hash it
 		# is given (return it, push it somewhere).
 		my %v0;
-		@v0{@$akeys} = map { $_->[0] } @$acols;
+		@v0{@$akeys} = map { OLD_PERL ? _cell($_, 0) : $_->[0] } @$acols;
 		@v0{@$skeys} = @$svals;
 		$_ = \%v0;
 		my $i0 = 0;                         # not a literal: the block may edit $_[1]
@@ -1912,7 +1914,7 @@ sub assign {
 		$new[0] = $out[0];
 		for my $i (1 .. $n - 1) {
 			my %view;
-			@view{@$akeys} = map { $_->[$i] } @$acols;
+			@view{@$akeys} = map { OLD_PERL ? _cell($_, $i) : $_->[$i] } @$acols;
 			@view{@$skeys} = @$svals;
 			$_ = \%view;
 			my $at = $i;                    # the block's own: $i says where to store
@@ -2202,7 +2204,7 @@ sub col { Stats::LikeR::col::_new(@_) }
 #        made unique R-style (name, name.1, name.2, ...) and a single warning is
 #        emitted noting that row names collided.
 sub concat {
-	my @frames = grep { defined } @_;
+	my @frames = map { _untied($_) } grep { defined } @_;
 	_usage_error('concat', 'needs at least one data frame') unless @frames;
 
 	for my $f (@frames) {
@@ -2266,7 +2268,8 @@ sub concat {
 			}
 			for my $c (@cols) {
 				if (ref $f->{$c} eq 'ARRAY') {
-					push @{ $out{$c} }, @{ $f->{$c} };
+					if (OLD_PERL) { _push_cells($out{$c}, $f->{$c}) }
+					else          { push @{ $out{$c} }, @{ $f->{$c} } }
 					push @{ $out{$c} }, (undef) x ($n - @{ $f->{$c} })
 						if @{ $f->{$c} } < $n;   # ragged short column
 				} else {
@@ -2569,6 +2572,7 @@ sub ncol {
 	_usage_error('ncol', 'expected an ARRAY or HASH ref (got '
 		. (defined $data ? (ref($data) || 'non-ref scalar') : 'undef') . ')')
 		unless defined $type && ($type eq 'ARRAY' || $type eq 'HASH');
+	$data = _untied($data, 1);
 
 	if ($type eq 'ARRAY') {
 		return 0 unless @$data;                     # empty frame
@@ -2632,6 +2636,9 @@ sub nrow {
 	return scalar @$data if $type eq 'ARRAY';
 
 	# HASH: HoA (keys are columns) or HoH (keys are rows, one per key).
+	# On a perl whose own reads do not leak, a plain frame is not looked over for
+	# tied values first: the pass was 14% of the time of a 200,000-row HoH.
+	$data = _untied($data, 1) if OLD_PERL or tied %$data;
 	return 0 unless %$data;                     # empty frame, either form
 	return scalar keys %$data if _hash_frame_form('nrow', $data) eq 'HoH';
 
@@ -2788,7 +2795,7 @@ sub summary {
 	my ($data, %args);
 	if (@_ && ref $_[0]) {
 		# summary(\@arr, ...) / summary(\%h, ...)
-		$data = shift;
+		$data = _untied(shift);
 		_usage_error($current_sub, 'arguments after the data must be name => value pairs')
 			if @_ % 2;
 		%args = @_;
@@ -5310,7 +5317,7 @@ sub fillna {
 # are not extended); AoA rows are not extended past their own length.  Returns
 # a NEW frame; the original is never modified.  Not exported.
 sub _impute_prop {
-	my $df   = shift;
+	my $df   = _untied(shift);
 	my $name = shift;
 	my $dir  = shift;
 	_usage_error($name, 'undefined data in first position') unless defined $df;
@@ -5392,7 +5399,7 @@ sub bfill { _impute_prop( shift, 'bfill', -1, @_ ) }
 # blocks interpolation across it).  Interpolated cells are floats.  Fills within
 # each column's existing length only; a non-ref row is passed through untouched.
 sub interpolate {
-	my $df = shift;
+	my $df = _untied(shift);
 	_usage_error('interpolate', 'undefined data in first position') unless defined $df;
 	my $shape = _df_shape($df, 'interpolate');
 	_usage_error('interpolate', 'arguments after the data frame must be name => value pairs')
@@ -5499,12 +5506,12 @@ sub interpolate {
 	if ($shape eq 'HoA') {
 		my %out;
 		for my $c (keys %$df) {
-			$out{$c} = ref $df->{$c} eq 'ARRAY' ? [ @{ $df->{$c} } ] : [];
+			$out{$c} = ref $df->{$c} eq 'ARRAY' ? (OLD_PERL ? _push_cells([], $df->{$c}) : [ @{ $df->{$c} } ]) : [];
 		}
 		for my $c (@targets) {
 			my $arr = $out{$c};
 			my $xcolseq = $x_is_col
-				? [ @{ ref $df->{$x_col} eq 'ARRAY' ? $df->{$x_col} : [] } ]
+				? _push_cells([], ref $df->{$x_col} eq 'ARRAY' ? $df->{$x_col} : [])
 				: undef;
 			my $coords = $mkcoords->(scalar @$arr, $xcolseq);
 			_interp_column_xs($arr, $coords, $method, $order, $dir, $limit, $area);
@@ -8690,8 +8697,8 @@ matching columns; C<remove> returns everything except them. The result is the
 same shape as the input (HoH → HoH, HoA → HoA, AoH → AoH), with cell values
 copied and the original structure left untouched. That includes the position
 of an C<each> loop you are part-way through on the data or on one of its rows,
-which carries on where it was. Tied hashes and arrays are accepted anywhere in
-the data.
+which carries on where it was. Tied hashes, arrays and scalars are accepted
+anywhere in the data and the arguments, and each tied value is fetched once.
 
 The selector — the value of C<keep> or C<remove> — can be given three ways:
 
@@ -8741,7 +8748,8 @@ function name — evaluated once per column. It is called as
 where C<$column_values> is an array ref of a copy of B<every> cell in the
 column, in row order, with undef standing in for an undef or missing cell.
 With C<keep>, columns for which the predicate is true are kept; with C<remove>,
-those columns are dropped.
+those columns are dropped. A function of this module, such as C<sd>, is not
+given the name, which it would take for data, so it can be the predicate itself.
 
 Two options change what the predicate is given, for functions that cannot take
 undef:
@@ -8755,7 +8763,8 @@ such as C<sd> gets clean input. C<< na =E<gt> 'keep' >> is the default described
 predicate is called with three arguments,
 C<< $predicate-E<gt>($column_values, $col_values, $column_name) >>, and both arrays
 hold only the rows where B<both> columns are defined (pairwise complete),
-so a two-column function such as C<cor> can take them directly.
+so a two-column function such as C<cor> can take them directly. C<cor> dies on
+a constant column, so test for one first, as below.
 
 =back
 
@@ -8765,12 +8774,14 @@ C<na> and C<against> cannot be given together.
  my $const = cfilter(\%hoa, keep => sub { sd($_[0]) == 0 });   # { z => [0,0,0] }
  # Drop the constant columns instead:
  my $varying = cfilter(\%hoa, remove => sub { sd($_[0]) == 0 }); # { x=>..., y=>... }
+ # The same by function name, since a standard deviation of 0 is false:
+ cfilter(\%hoa, keep => 'sd');                                  # { x=>..., y=>... }
  # A bare function name resolves in Stats::LikeR:: (use a package for your own):
- cfilter(\%hoa, keep => 'some_predicate');
+ cfilter(\%hoa, keep => 'main::some_predicate');
  # Drop the constant columns of data with gaps: sd() gets only defined cells
  cfilter(\%gappy, remove => sub { sd($_[0]) == 0 }, na => 'omit');
  # Keep the columns strongly correlated with y (y itself included)
- cfilter(\%hoa, keep => sub { abs(cor($_[0], $_[1])) > 0.9 }, against => 'y');
+ cfilter(\%hoa, keep => sub { sd($_[0]) > 0 && abs(cor($_[0], $_[1])) > 0.9 }, against => 'y');
 
 A bare string is always treated as a B<function name>, not a single column
 name, so to keep one column by name use an array ref: C<< keep =E<gt> ['x'] >>.

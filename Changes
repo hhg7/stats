@@ -13,6 +13,56 @@ Revision history for Stats-LikeR
    unchanged. A table with a total of 1e6 also takes 18 ms where it took
    32.
 
+ [cfilter(): functions as predicates, tied data, and names past ASCII]
+
+ - A function of this module could not be the predicate, though the
+   documentation said so: `keep => 'sd'`, `keep => 'cor'` with `against`,
+   and `keep => \&cor` died, because cfilter() passed the column's name
+   as another argument. These functions no longer get the name. Every
+   other sub still does.
+ - The documentation's own example with cor() died on its constant column.
+ - A tied value whose FETCH changed the table, the list of names or the
+   qr// during the call could crash perl. Everything the call needs is now
+   read before it is used or held.
+ - A tied list of names, a tied name in a list, and a tied `against` were
+   refused.
+ - The predicate got the rows of a tied hash of hashes in the order of a
+   plain hash, not of the tie. A test that depends on row order, such as
+   whether a column increases, could then choose the wrong columns.
+ - Each tied cell was FETCHed once for the predicate, again for the result
+   and more with `against`, so a predicate could test a value the result
+   did not hold. A tied value is now FETCHed once.
+ - An error showed a name past ASCII as its UTF-8 bytes, and stopped at a
+   NUL. The same is fixed in chisq_test(), col2col(), hoa2hoh(),
+   hoh2hoa(), merge(), p_adjust() and predict(). From perl 5.16 on, a
+   function with such a name was not found by cfilter() or col2col().
+   A mutation analysis and a comparison with a model in plain Perl found
+   these. t/cfilter.R.pandas.t is new, with R's Filter(), dplyr's select()
+   and pandas' DataFrame.filter().
+
+ [A tied scalar as an argument]
+
+ - A frame kept in a tied hash and passed as `$t{df}`, or held in a tied
+   scalar, was refused by aoh2hoa(), cfilter(), col2col(), csort(),
+   filter(), group_by(), hoa2aoh(), hoh2hoa(), merge(), sample() and
+   vals(), among others, because its value was tested before it was
+   fetched. Every function in C now fetches each argument once, first.
+
+ [Leaks when a tied value cannot be fetched]
+
+ - A FETCH that died during the call leaked in most functions that take a
+   frame. select_cols(), drop_cols() and rename_cols() lost everything they
+   had built, on every perl, and colnames() a list. Before perl 5.18, where
+   perl's own copy of a tied value leaks when its FETCH dies, and so does a
+   tied hash's walk that is cut short, agg(), assign(), concat(), csort(),
+   filter(), group_by(), h2aoh(), hoa2aoh(), interpolate(), ncol(), vals()
+   and a dozen others lost one or more values a call. None of them does now.
+   t/tied.fetch_dies.leaks.t calls 27 functions with a FETCH that dies early
+   and late. A sub of the caller's own that reads a tied value still leaks on
+   such a perl, which no module can prevent.
+ - A read of a tied hash by this module leaked the entry that the caller's
+   own each() on it was at, before perl 5.18.
+
  [lm() and glm(): wrong fits on nearly collinear designs, and other fixes]
 
  - lm() and glm() could return a badly wrong fit, with no warning, when a

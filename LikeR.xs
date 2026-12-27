@@ -16,6 +16,37 @@
 #include <string.h>
 #include <stdint.h> // uint64_t — harmless if perl.h already pulled it in
 
+/*A new copy of a cell, its get magic run once.
+
+The cell is held while its FETCH runs: one that empties the cell's container
+would otherwise free the cell, and perls before 5.18 then lost the value.  The
+magic runs before the copy is made, because newSVsv() on those perls leaked the
+copy when the FETCH died.*/
+static SV *sv_copy_once(pTHX_ SV *sv) { // no restrict: perl-managed
+	if (SvGMAGICAL(sv)) {
+		(void)sv_2mortal(SvREFCNT_inc_simple_NN(sv));
+		SvGETMAGIC(sv);
+	}
+	SV *c = newSV(0);
+	sv_setsv_flags(c, sv, SV_NOSTEAL);
+	return c;
+}
+/*newSVsv() and sv_mortalcopy() that leak nothing when a FETCH dies.
+
+perl's own, before 5.18, allocate the copy and then run the get magic, so a
+FETCH that dies leaves the copy behind.  Every copy this file makes of a cell
+that may be tied goes through one of these two names, so they are replaced here
+and not at each call.  Up to 0.3508 csort(), filter(), vals(), value_counts()
+and a dozen others leaked one SV a call that way.*/
+#if PERL_VERSION < 18
+static SV *newSVsv_noleak(pTHX_ SV *sv) { // no restrict: perl-managed
+	return sv ? sv_copy_once(aTHX_ sv) : NULL; // NULL in, NULL out, as perl's
+}
+#  undef newSVsv
+#  define newSVsv(sv)	newSVsv_noleak(aTHX_ sv)
+#  undef sv_mortalcopy
+#  define sv_mortalcopy(sv)	sv_2mortal(newSVsv_noleak(aTHX_ sv))
+#endif
 /*Every XSUB holds what its reference arguments refer to.
 
 An XSUB that takes SvRV() of an argument borrows the referent: perl's
@@ -27,12 +58,39 @@ cell after taking SvRV().  xs_args_hold() takes a reference on each
 referent, as a mortal, so it lives until the statement that made the call
 is over; dXSARGS, which xsubpp opens every XSUB with, is redefined to call it,
 so no XSUB can be added without it.  It costs a refcount pair and a tmps slot
-per reference argument.  Containers *inside* an argument (an AoA's rows) are
+per reference argument.
+
+An argument with get magic -- a tied scalar, or an element of a tied hash or
+array, such as the $t{df} of a frame kept in one -- is replaced first by a
+mortal copy, which is what `my ($x) = @_` does for a Perl sub: its value is
+FETCHed here, once, and everything after reads a plain scalar.  Up to 0.3508
+such an argument had no value until some code ran its magic, and a dozen XSUBs
+(csort, filter, merge, vals, ...) tested SvROK() first and refused the frame.
+The plain arguments beside it are copied too, before any FETCH runs, so that one
+which assigns to the caller's variables does not change them: the stack holds
+the variables themselves.
+
+Containers *inside* an argument (an AoA's rows) are
 held where they are read; see sv_hold().  The redefinition is perl's own
 (XSUB.h, the same text from 5.10 to 5.44) plus the call.*/
 static void xs_args_hold(pTHX_ SSize_t ax, SSize_t items) {
+	bool magic = FALSE; // an argument has get magic
 	for (SSize_t i = 0; i < items; i++) {
 		SV *a = PL_stack_base[ax + i];
+		if (a && SvGMAGICAL(a)) magic = TRUE;
+	}
+	for (SSize_t i = 0; magic && i < items; i++) {
+		SV *a = PL_stack_base[ax + i];
+		if (a && SvGMAGICAL(a)) (void)sv_2mortal(SvREFCNT_inc_simple_NN(a)); // held: an earlier argument's FETCH can free it
+		else if (a) PL_stack_base[ax + i] = sv_mortalcopy(a);
+	}
+	for (SSize_t i = 0; i < items; i++) {
+		SV *a = PL_stack_base[ax + i];
+		if (a && SvGMAGICAL(a)) {
+			SV *copy = sv_newmortal(); // mortal before the FETCH, so one that dies leaks nothing
+			sv_setsv(copy, a);
+			PL_stack_base[ax + i] = a = copy;
+		}
 		if (a && SvROK(a)) (void)sv_2mortal(SvREFCNT_inc_simple_NN(SvRV(a)));
 	}
 }
@@ -4056,7 +4114,7 @@ deleted and freed it. The check compares pointers along the entry's bucket
 chain, using the hash read while the entry was known to be live, so it never
 reads a freed one; if the entry has gone, the iterator is left reset, which is
 what every walk did before. A tied hash's iterator is FIRSTKEY/NEXTKEY,
-which any walk restarts, so it is left alone.
+which any walk restarts, so it is not kept, only freed: see iter_tied_free().
 
 Every hash, tied or not, is held for the scope, so a FETCH, or a predicate,
 that frees it from its container cannot free it under the walk.  Up to 0.3504
@@ -4104,10 +4162,29 @@ static void S_iter_restore(pTHX_ void *p) {
 	}
 	SvREFCNT_dec((SV*)hv);
 }
+/*Free the entry a tied hash's iterator holds, if it holds one.
+
+perl before 5.18 does not flag that entry, so the next hv_iterinit() dropped it
+and its key: a leak for every walk cut short, by a FETCH that died above all.
+The entry is known by its key, which is an SV; one that is in the buckets, of a
+hash since untied, has none and is left alone. Later perls set the flag
+themselves, and this only resets the iterator early.*/
+static void iter_tied_free(pTHX_ HV *hv) {
+	HE *he = HvEITER_get(hv);
+	if (!he || HeKLEN(he) != HEf_SVKEY) return;
+	HvLAZYDEL_on(hv);
+	hv_iterinit(hv);
+}
+static void S_iter_tied_end(pTHX_ void *p) {
+	HV *hv = (HV*)p;
+	iter_tied_free(aTHX_ hv);
+	SvREFCNT_dec((SV*)hv);
+}
 static void iter_keep(pTHX_ HV *hv) {
 	SvREFCNT_inc_simple_void_NN((SV*)hv);
 	if (SvRMAGICAL(hv) && mg_find((SV*)hv, PERL_MAGIC_tied)) {
-		SAVEFREESV((SV*)hv); // held, with no iterator to keep
+		iter_tied_free(aTHX_ hv); // the caller's own each(), which the walk restarts
+		SAVEDESTRUCTOR_X(S_iter_tied_end, hv); // held until then
 		return;
 	}
 	HE *eiter = HvEITER_get(hv);
@@ -4150,8 +4227,11 @@ empty or malformed (lm, chisq_test, hoa2aoh, ...).
 he_val() is the value of an iterated entry with its magic run, and hv_nkeys()
 a count that walks a tied hash. A tied iterator is also why key pointers from
 HePV() must be copied before the next hv_iternext(): it replaces its key SV at
-every step. And a tied walk must run to the end -- see cfilter for the leak
-perl before 5.18 has when hv_iterinit() cuts one short.*/
+every step. And a tied walk must run to the end or be made under iter_keep():
+perl before 5.18 does not mark the entry a tied iterator holds for freeing, so
+an hv_iterinit() that cuts a walk short leaks it and its key (t/cfilter.t's tied
+leak test failed on 5.10.1, 5.12.5 and 5.16.3). Finishing the walk only calls
+NEXTKEY; iter_keep() frees the entry on the way out, a dying FETCH included.*/
 #define HV_IS_TIED(hv)	(SvRMAGICAL(hv) && mg_find((const SV *)(hv), PERL_MAGIC_tied))
 /*Hold sv until the enclosing scope is left, and return it.
 
@@ -4168,6 +4248,23 @@ static SV *sv_hold(pTHX_ SV *sv) {
 	return sv;
 }
 
+/*The sub a function name names, or NULL.  A bare name is looked up in
+Stats::LikeR.  The lookup takes the SV and not its bytes, so a name past ASCII
+keeps its UTF-8 flag: up to 0.3508 cfilter() and col2col() did not find
+'main::gr\x{f6}\x{df}e' from perl 5.16 on, where symbol names are characters.*/
+static CV *cv_by_name(pTHX_ SV *name) { // no restrict: perl-managed
+	STRLEN nl;
+	const char *s = SvPV(name, nl);
+	SV *fq = name;
+	bool qualified = FALSE;
+	for (STRLEN i = 0; i + 1 < nl && !qualified; i++) qualified = s[i] == ':' && s[i + 1] == ':';
+	if (!qualified) fq = sv_2mortal(newSVpvf("Stats::LikeR::%" SVf, SVfARG(name)));
+	GV *gv = gv_fetchsv(fq, 0, SVt_PVCV);
+	if (!gv) return NULL;
+	if (SvROK((SV *)gv)) // from 5.22 a stash can hold a reference to the sub in place of a glob
+		return SvTYPE(SvRV((SV *)gv)) == SVt_PVCV ? (CV *)SvRV((SV *)gv) : NULL;
+	return isGV((SV *)gv) ? GvCVu(gv) : NULL;
+}
 /*A holder for the rows of a frame that are read after perl code has run, and
 the same row taken into it.  A tied cell's FETCH, or a later row's, can empty
 the frame, and up to 0.3503 lm(), glm() and predict() then read the rows they
@@ -4253,10 +4350,12 @@ static int64_t *ft_cells(size_t nrow, size_t ncol) {
 		croak("fisher_test: a %" UVuf "x%" UVuf " table is too large", (UV)nrow, (UV)ncol);
 	return (int64_t *)ft_mem(nrow * ncol, sizeof(int64_t));
 }
+static void cf_copy_row(pTHX_ HV *row, HV *nr, HV *keepset); // defined with cfilter()'s helpers, further down
+
 /*A plain, mortal copy of a tied hash or array c: each value copied by
-newSVsv(), which runs its FETCH once. A blessed container's copy keeps the
-class.*/
-static SV *untie_copy(pTHX_ SV *c) { // no restrict: perl-managed
+sv_copy_once(), which runs its FETCH once.  A hash is walked to its end before
+any FETCH runs, since one that dies would cut the walk short (see HV_IS_TIED).*/
+static SV *untie_plain(pTHX_ SV *c) { // no restrict: perl-managed
 	SV *dst;
 	if (SvTYPE(c) == SVt_PVAV) {
 		AV *src = (AV *)c;
@@ -4265,17 +4364,24 @@ static SV *untie_copy(pTHX_ SV *c) { // no restrict: perl-managed
 		if (n > 0) av_extend(d, n - 1);
 		for (SSize_t i = 0; i < n; i++) {
 			SV **p = av_fetch(src, i, 0);
-			av_push(d, p ? newSVsv(*p) : newSV(0));
+			av_push(d, p ? sv_copy_once(aTHX_ *p) : newSV(0));
 		}
 		dst = (SV *)d;
 	} else {
 		HV *src = (HV *)c;
 		HV *d = (HV *)sv_2mortal((SV *)newHV());
-		hv_iterinit(src); //a tied walk restarts FIRSTKEY anyway: nothing to keep (see hv_nkeys)
-		for (HE *e; (e = hv_iternext(src)) != NULL; )
-			(void)hv_store_ent(d, hv_iterkeysv(e), newSVsv(hv_iterval(src, e)), 0);
+		ENTER;
+		SAVETMPS;
+		cf_copy_row(aTHX_ src, d, NULL);
+		FREETMPS;
+		LEAVE;
 		dst = (SV *)d;
 	}
+	return dst;
+}
+//untie_plain(), with a blessed container's copy put in the same class.
+static SV *untie_copy(pTHX_ SV *c) { // no restrict: perl-managed
+	SV *dst = untie_plain(aTHX_ c);
 	if (SvOBJECT(c)) { //sv_bless() wants a reference
 		SV *rv = sv_2mortal(newRV_inc(dst));
 		(void)sv_bless(rv, SvSTASH(c));
@@ -16797,7 +16903,7 @@ static void flt_check_cols(pTHX_ SV *cols, HV *inhv, AV *inav, short int shape) 
 			for (SSize_t j = 0; j < nw; j++)
 				if (!found[j] && hv_exists_ent(row, av_at(aTHX_ want, j), 0)) { found[j] = 1; left--; }
 		}
-		if (HV_IS_TIED(inhv)) while (hv_iternext(inhv)) {} //finish a tied walk rather than restart it: see cfilter
+		if (HV_IS_TIED(inhv)) while (hv_iternext(inhv)) {} //finish a tied walk rather than restart it: see HV_IS_TIED
 		ITER_KEEP_END;
 	}
 	if (any_row && left) {
@@ -16814,10 +16920,11 @@ static int h2h_keycmp(const void *pa, const void *pb) {
 	return sv_cmp(*a, *b);
 }
 /*Call a column predicate and return its truth: $cv->($col, $name), or
-$cv->($col, $ref, $name) when b_av is given (cfilter's `against`). $col holds
-the column's cells as cfilter's na/against policy chose them -- every cell,
-undef included, unless na => 'omit' or against dropped some. Used so a block
-like sub { sd($_[0]) == 0 } can pick columns out.*/
+$cv->($col, $ref, $name) when b_av is given (cfilter's `against`); name_sv is
+NULL for a function that takes no name (see cf_takes_name()). $col holds the
+column's cells as cfilter's na/against policy chose them -- every cell, undef
+included, unless na => 'omit' or against dropped some. Used so a block like
+sub { sd($_[0]) == 0 } can pick columns out.*/
 static bool cf_pred(pTHX_ SV *cv_sv, AV *a_av, AV *b_av, SV *name_sv) {
 	dSP;
 	bool truth = 0;
@@ -16827,7 +16934,7 @@ static bool cf_pred(pTHX_ SV *cv_sv, AV *a_av, AV *b_av, SV *name_sv) {
 	PUSHMARK(SP);
 	XPUSHs(sv_2mortal(newRV_inc((SV*)a_av)));
 	if (b_av) XPUSHs(sv_2mortal(newRV_inc((SV*)b_av)));
-	XPUSHs(sv_2mortal(newSVsv(name_sv)));
+	if (name_sv) XPUSHs(sv_2mortal(newSVsv(name_sv)));
 	PUTBACK;
 	count = call_user_sv(aTHX_ cv_sv, G_SCALAR);
 	SPAGAIN;
@@ -16843,18 +16950,107 @@ static bool cf_pred(pTHX_ SV *cv_sv, AV *a_av, AV *b_av, SV *name_sv) {
 /*cfilter helpers. None of the pointers carries restrict: they are all perl
 containers (HV/AV/SV internals), which the perl API may reach by other routes.*/
 
+/*Whether the predicate cv is handed the column's name after its cells: every
+sub but this module's own exported functions, whose next argument means
+something else. Up to 0.3508 they got it too, so keep => 'sd' died on the name
+as a non-numeric value and keep => 'cor' took it for the method. The sub is
+known by its glob, so \&sd and an imported 'main::sd' count as sd; a sub the
+user put in this package is not on the list.*/
+static bool cf_takes_name(pTHX_ CV *cv) {
+	GV *gv = CvGV(cv);
+	if (!gv || !isGV((SV *)gv) || GvSTASH(gv) != gv_stashpvs("Stats::LikeR", 0)) return TRUE;
+	AV *ours = get_av("Stats::LikeR::EXPORT_OK", 0);
+	const SSize_t n = ours ? av_len(ours) + 1 : 0;
+	for (SSize_t i = 0; i < n; i++) {
+		SV **ep = av_fetch(ours, i, 0);
+		STRLEN l;
+		const char *s;
+		if (!ep) continue;
+		s = SvPV(*ep, l);
+		if (l == (STRLEN)GvNAMELEN(gv) && memEQ(s, GvNAME(gv), l)) return FALSE;
+	}
+	return TRUE;
+}
+/*The rows or columns of a table, in order: a reference to each in `cons`, and a
+hash frame's keys in `keys`. *tied is set when the frame or one of its values
+was tied; each such value is FETCHed once, here.
+
+kind is 0 = array of hashes, 1 = hash of arrays, 2 = hash of hashes (and an
+empty hash), or -1 to take it from the frame; it is returned.
+
+A hash is walked to its end before any FETCH runs, and its values are held.
+Up to 0.3508 the walk and the FETCHes alternated: one that emptied the frame
+freed the entry the walk was on, and its key was then read from freed memory.*/
+static short int cf_frame(pTHX_ SV *frame, short int kind, AV *keys, AV *cons, bool *tied) {
+	if (SvRMAGICAL(frame) && mg_find(frame, PERL_MAGIC_tied)) *tied = TRUE;
+	if (SvTYPE(frame) == SVt_PVAV) {
+		AV *a = (AV *)frame;
+		const SSize_t n = av_len(a) + 1;
+		for (SSize_t r = 0; r < n; r++) {
+			ENTER;
+			SAVETMPS; // a tied array's elements are mortals
+			SV **ep = av_fetch(a, r, 0);
+			SV *v = ep ? *ep : NULL;
+			if (v && SvGMAGICAL(v)) {
+				*tied = TRUE;
+				(void)sv_2mortal(SvREFCNT_inc_simple_NN(v)); // held: its FETCH can empty the frame
+				SvGETMAGIC(v);
+			}
+			if (!v || !SvROK(v) || SvTYPE(SvRV(v)) != SVt_PVHV) croak("cfilter: array elements must be hash refs (array of hashes)");
+			av_push(cons, newRV_inc(SvRV(v)));
+			FREETMPS;
+			LEAVE;
+		}
+		return 0;
+	}
+	HV *h = (HV *)frame;
+	AV *vals = (AV *)sv_2mortal((SV *)newAV());
+	ENTER;
+	SAVETMPS; // hv_iterkeysv() returns a new mortal for every key
+	iter_keep(aTHX_ h);
+	hv_iterinit(h);
+	for (HE *e; (e = hv_iternext(h)) != NULL; ) {
+		SV *v = hv_iterval(h, e); // a mortal when the frame is tied
+		av_push(keys, newSVsv(hv_iterkeysv(e)));
+		av_push(vals, SvREFCNT_inc_simple_NN(v));
+	}
+	FREETMPS;
+	LEAVE;
+	const SSize_t n = av_len(vals) + 1;
+	for (SSize_t i = 0; i < n; i++) {
+		SV *v = AvARRAY(vals)[i];
+		if (SvGMAGICAL(v)) {
+			*tied = TRUE;
+			SvGETMAGIC(v);
+		}
+		const svtype t = SvROK(v) ? SvTYPE(SvRV(v)) : SVt_NULL;
+		if (kind < 0) { // the first value says which kind of frame it is
+			if (t == SVt_PVAV) kind = 1;
+			else if (t == SVt_PVHV) kind = 2;
+			else croak("cfilter: hash values must be array refs (HoA) or hash refs (HoH)");
+		}
+		if (kind == 1 && t != SVt_PVAV) croak("cfilter: every value must be an array ref (hash of arrays)");
+		if (kind == 2 && t != SVt_PVHV) croak("cfilter: every value must be a hash ref (hash of hashes)");
+		av_push(cons, newRV_inc(SvRV(v)));
+	}
+	return kind < 0 ? 2 : kind;
+}
 /*Add the keys of one AoH/HoH row that `universe` has not seen to it and to
-`colnames`, keeping first-seen order. hv_iterkeysv() returns a new mortal for
-every key, so the row gets its own temps scope: without one, a 20000 x 50 AoH
-left a million of them alive until the caller's statement ended (about 100 MB
-of RSS to select a 4.7 MB column).*/
-static void cf_union(pTHX_ HV *row, HV *universe, AV *colnames) {
+`colnames`, keeping first-seen order; returns whether a cell of an untied row
+has get magic. hv_iterkeysv() returns a new mortal for every key, so the row
+gets its own temps scope: without one, a 20000 x 50 AoH left a million of them
+alive until the caller's statement ended (about 100 MB of RSS to select a
+4.7 MB column).*/
+static bool cf_union(pTHX_ HV *row, HV *universe, AV *colnames) {
+	const bool tied = cBOOL(HV_IS_TIED(row)); // a tied hash's HeVAL() is never filled in
+	bool magic = FALSE;
 	ENTER;
 	SAVETMPS;
 	iter_keep(aTHX_ row);
 	hv_iterinit(row);
 	for (HE *ie; (ie = hv_iternext(row)) != NULL; ) {
 		SV *ck = hv_iterkeysv(ie);
+		if (!tied && SvGMAGICAL(HeVAL(ie))) magic = TRUE;
 		if (!hv_exists_ent(universe, ck, 0)) {
 			(void)hv_store_ent(universe, ck, SvREFCNT_inc_simple_NN(&PL_sv_yes), 0);
 			av_push(colnames, newSVsv(ck));
@@ -16862,10 +17058,12 @@ static void cf_union(pTHX_ HV *row, HV *universe, AV *colnames) {
 	}
 	FREETMPS;
 	LEAVE;
+	return magic;
 }
 /*Row r of one column, or NULL where the cell is missing, with its get magic run. `src` is the column's
 AV for a HoA (NULL otherwise); for an AoH/HoH, `rows` holds references to the
-rows and `ck` is the column's key.*/
+rows and `ck` is the column's key. The caller has a temps scope: a cell with
+magic is held in it, since its FETCH can free it.*/
 static SV *cf_cell(pTHX_ AV *src, AV *rows, SV *ck, SSize_t r) {
 	SV *cell = NULL;
 	if (src) {
@@ -16875,7 +17073,10 @@ static SV *cf_cell(pTHX_ AV *src, AV *rows, SV *ck, SSize_t r) {
 		HE *che = hv_fetch_ent((HV*)SvRV(AvARRAY(rows)[r]), ck, 0, 0);
 		if (che) cell = HeVAL(che);
 	}
-	if (cell) SvGETMAGIC(cell); // a tied row or column only fetches here; copy with cf_dup()
+	if (cell && SvGMAGICAL(cell)) { // only where an earlier predicate tied something: see cf_untie()
+		(void)sv_2mortal(SvREFCNT_inc_simple_NN(cell));
+		SvGETMAGIC(cell);
+	}
 	return cell;
 }
 // A copy of a cell whose get magic has already run, so a tied FETCH runs once.
@@ -16897,16 +17098,81 @@ static AV *cf_column(pTHX_ AV *src, AV *rows, SV *ck, SSize_t nrows, bool omit) 
 	}
 	return col;
 }
-/*Copy the cells of `row` whose key is in `keepset` into `nr`. The caller gives
-each row its own scope, with SAVETMPS: hv_iterkeysv() mortalises every key, and
-iter_keep() restores the row's iterator at its LEAVE.*/
+/*Copy every cell of the column `src` onto the end of `dst`, each FETCHed once.
+The caller holds both.*/
+static void cf_copy_col(pTHX_ AV *src, AV *dst) {
+	const SSize_t n = av_len(src) + 1;
+	const bool scope = cBOOL(SvRMAGICAL((SV *)src)); // a tied array's elements are mortals
+	if (n > 0) av_extend(dst, av_len(dst) + n);
+	for (SSize_t i = 0; i < n; i++) {
+		if (scope) { ENTER; SAVETMPS; }
+		SV **ep = av_fetch(src, i, 0);
+		av_push(dst, (ep && *ep) ? sv_copy_once(aTHX_ *ep) : newSV(0));
+		if (scope) { FREETMPS; LEAVE; }
+	}
+}
+/*Copy the cells of `row` whose key is in `keepset`, or every cell when it is
+NULL, into `nr`. The caller holds both and gives each row its own scope, with
+SAVETMPS: hv_iterkeysv() mortalises every key, and iter_keep() restores the
+row's iterator at its LEAVE.
+
+A tied cell is only copied once the walk is over, because its FETCH may empty
+the row or walk it itself.*/
 static void cf_copy_row(pTHX_ HV *row, HV *nr, HV *keepset) {
+	AV *later = NULL; // key, cell, key, cell, ... of the tied cells; NULL = none
 	iter_keep(aTHX_ row);
 	hv_iterinit(row);
 	for (HE *ie; (ie = hv_iternext(row)) != NULL; ) {
 		SV *ck = hv_iterkeysv(ie);
-		if (hv_exists_ent(keepset, ck, 0)) (void)hv_store_ent(nr, ck, newSVsv(hv_iterval(row, ie)), 0);
+		if (keepset && !hv_exists_ent(keepset, ck, 0)) continue;
+		SV *cell = hv_iterval(row, ie);
+		if (SvGMAGICAL(cell)) {
+			if (!later) later = (AV *)sv_2mortal((SV *)newAV());
+			av_push(later, SvREFCNT_inc_simple_NN(ck));
+			av_push(later, SvREFCNT_inc_simple_NN(cell));
+		} else (void)hv_store_ent(nr, ck, cf_dup(aTHX_ cell), 0);
 	}
+	const SSize_t n = later ? av_len(later) + 1 : 0;
+	for (SSize_t i = 0; i < n; i += 2) {
+		SV *c = sv_copy_once(aTHX_ AvARRAY(later)[i + 1]);
+		(void)hv_store_ent(nr, AvARRAY(later)[i], c, 0);
+	}
+}
+// Whether a column is tied or holds a tied cell.
+static bool cf_col_tied(pTHX_ AV *col) {
+	if (SvRMAGICAL((SV *)col) && mg_find((SV *)col, PERL_MAGIC_tied)) return TRUE;
+	for (SSize_t i = 0; i <= AvFILLp(col); i++)
+		if (AvARRAY(col)[i] && SvGMAGICAL(AvARRAY(col)[i])) return TRUE;
+	return FALSE;
+}
+/*Replace the tied container, or the container of tied cells, that cons[i]
+refers to by a plain copy, so that the predicate and the result see one FETCH
+of each cell. Up to 0.3508 each made its own, and a tie that answers
+differently the second time had its columns chosen on values the result did not
+hold. The copy is owned by cons before any FETCH runs, so one that dies leaks
+nothing.
+
+`copies` finds the copy of a row that is in the table twice, by the row's
+address; `held` keeps the original, so no other row can come to have it.*/
+static void cf_untie(pTHX_ AV *cons, SSize_t i, HV *copies, AV *held) {
+	SV *con = SvRV(AvARRAY(cons)[i]);
+	SV **ep = hv_fetch(copies, (const char *)&con, (I32)sizeof con, 0);
+	if (ep) {
+		(void)av_store(cons, i, newRV_inc(SvRV(*ep)));
+		return;
+	}
+	const bool is_av = SvTYPE(con) == SVt_PVAV;
+	SV *copy = is_av ? (SV *)newAV() : (SV *)newHV();
+	SV *ref = newRV_noinc(copy);
+	av_push(held, newRV_inc(con));
+	(void)av_store(cons, i, ref);
+	(void)hv_store(copies, (const char *)&con, (I32)sizeof con, newRV_inc(copy), 0);
+	ENTER;
+	SAVETMPS;
+	if (is_av) cf_copy_col(aTHX_ (AV *)con, (AV *)copy);
+	else       cf_copy_row(aTHX_ (HV *)con, (HV *)copy, NULL);
+	FREETMPS;
+	LEAVE;
 }
 /* Helpers for _parse_csv_file
 save-stack destructor: closes the input handle on ANY exit, including a
@@ -26405,15 +26671,19 @@ static void rank_str_sort(pTHX_ SV *const *restrict svs, rank_pair *restrict v, 
  AoH/HoH/AoA incl. ragged + utf8 keys; SV sharing confirmed by address; and
  zero net live-SV growth over 20k build/free iterations on every path.*/
 
-// shared inner-row builders (all SHARE cell SVs via refcount)
+/*shared inner-row builders (all SHARE cell SVs via refcount)
 
-/* select: new inner HV holding keys[0..nkeys-1]; a present cell is shared, an
+Each fills a row the caller has already stored in the result, which is mortal,
+so that a tied row's FETCH that dies frees everything built so far.  Up to
+0.3508 the result, the row and the key table were all leaked.*/
+
+/* select: fill out with keys[0..nkeys-1]; a present cell is shared, an
  absent one becomes a fresh mutable undef.  hash=0 lets hv normalise utf8.*/
-static HV *row_select(pTHX_ HV *src, SV **keys, SSize_t nkeys) {
-	HV *out = newHV();
+static void row_select(pTHX_ HV *out, HV *src, SV **keys, SSize_t nkeys) {
 	/*A tied row has no cell SV to share: what hv_fetch_ent() hands back is a
 	mortal placeholder that only FETCHes when read, so its cells are copied.*/
 	const bool tied = src && HV_IS_TIED(src);
+	if (tied) (void)sv_2mortal(SvREFCNT_inc_simple_NN((SV *)src)); // its FETCH can free it from the frame
 	if (nkeys > 0) hv_ksplit(out, (IV)nkeys);
 	for (SSize_t j = 0; j < nkeys; j++) {
 		HE *e = src ? hv_fetch_ent(src, keys[j], 0, 0) : NULL;
@@ -26423,7 +26693,6 @@ static HV *row_select(pTHX_ HV *src, SV **keys, SSize_t nkeys) {
 		else               { val = newSV(0); } // absent -> undef
 		(void)hv_store_ent(out, keys[j], val, 0);
 	}
-	return out;
 }
 
 /*Store val in out under the key of he, an entry of another hash, as perl's
@@ -26456,11 +26725,10 @@ static SV *fr_he_keysv(pTHX_ HE *he, U32 *restrict hash) { // no restrict on he:
 	return newSVhek(HeKEY_hek(he));
 }
 
-/* drop: new inner HV = every source key not present in drop_hv; cells shared.
+/* drop: fill out with every source key not present in drop_hv; cells shared.
  The source entry's own key bytes/utf8/hash are reused (no re-hash, utf8-safe).*/
-static HV *row_drop(pTHX_ HV *src, HV *drop_hv) {
-	HV *out = newHV();
-	if (!src) return out;
+static void row_drop(pTHX_ HV *out, HV *src, HV *drop_hv) {
+	if (!src) return;
 	/*a tied row: HeVAL() is never filled in, its cells are copied rather than
 	shared (see row_select), and HeHASH() is no hash, so 0 lets hv_store hash.*/
 	const bool tied = cBOOL(HV_IS_TIED(src));
@@ -26475,14 +26743,12 @@ static HV *row_drop(pTHX_ HV *src, HV *drop_hv) {
 		fr_store_he(aTHX_ out, he, val); // keeps a WASUTF8 key's UTF-8 flag
 	}
 	ITER_KEEP_END;
-	return out;
 }
 
-/* rename: new inner HV; a key found in map_hv is re-labelled with the map's
+/* rename: fill out; a key found in map_hv is re-labelled with the map's
  new-name SV (utf8-normalised), others keep their source key verbatim.*/
-static HV *row_rename(pTHX_ HV *src, HV *map_hv) {
-	HV *out = newHV();
-	if (!src) return out;
+static void row_rename(pTHX_ HV *out, HV *src, HV *map_hv) {
+	if (!src) return;
 	const bool tied = cBOOL(HV_IS_TIED(src)); // as in row_drop
 	ITER_KEEP_BEGIN(src);
 	hv_iterinit(src);
@@ -26496,13 +26762,11 @@ static HV *row_rename(pTHX_ HV *src, HV *map_hv) {
 		else           fr_store_he(aTHX_ out, he, val); // keeps a WASUTF8 key's UTF-8 flag
 	}
 	ITER_KEEP_END;
-	return out;
 }
 
-/* AoA select/keep: new inner AV of the given positions; cells shared, an
+/* AoA select/keep: fill out with the given positions; cells shared, an
  out-of-range position becomes a fresh mutable undef.*/
-static AV *rowA_select(pTHX_ AV *src, IV *idx, SSize_t n) {
-	AV *out = newAV();
+static void rowA_select(pTHX_ AV *out, AV *src, IV *idx, SSize_t n) {
 	if (n > 0) av_extend(out, n - 1);
 	for (SSize_t j = 0; j < n; j++) {
 		SV **ep = src ? av_fetch(src, idx[j], 0) : NULL;
@@ -26511,7 +26775,6 @@ static AV *rowA_select(pTHX_ AV *src, IV *idx, SSize_t n) {
 		else           { val = newSV(0); }
 		av_push(out, val);
 	}
-	return out;
 }
 
 /*merge() helpers -- full relational join (R merge / pandas merge).
@@ -26632,7 +26895,7 @@ mg_prep(pTHX_ SV *frame, const char *side, mg_frame *f) {
 	if (!e0) { ITER_KEEP_END; return; } //empty hash -> empty frame; the return closes the walk's scope too
 	SV *v0 = he_val(aTHX_ hv, e0); //a tied hash's is a mortal, so it outlives the scope below
 	const bool tied = cBOOL(HV_IS_TIED(hv));
-	if (tied) while (hv_iternext(hv)) {} //finish a tied walk rather than restart it: see cfilter
+	if (tied) while (hv_iternext(hv)) {} //finish a tied walk rather than restart it: see HV_IS_TIED
 	ITER_KEEP_END;
 	if (SvROK(v0) && SvTYPE(SvRV(v0)) == SVt_PVHV) { //HoH: values are rows
 		AV *names = (AV *)sv_2mortal((SV *)newAV()); //row names, aligned with f->rows
@@ -26780,7 +27043,7 @@ mg_shape(pTHX_ SV *frame) {
 	HE *e = hv_iternext(hv);
 	if (!e) { ITER_KEEP_END; return 1; } //the early return closes the walk's scope too
 	SV *v = he_val(aTHX_ hv, e); //a tied hash's is a mortal, so it outlives the scope below
-	if (HV_IS_TIED(hv)) while (hv_iternext(hv)) {} //finish a tied walk rather than restart it: see cfilter
+	if (HV_IS_TIED(hv)) while (hv_iternext(hv)) {} //finish a tied walk rather than restart it: see HV_IS_TIED
 	ITER_KEEP_END;
 	if (SvROK(v) && SvTYPE(SvRV(v)) == SVt_PVHV) return 2;
 	return 1;
@@ -32237,6 +32500,22 @@ static HE *view_walk_next(pTHX_ view_walk *restrict w) {
 static void view_walk_end(pTHX_ view_walk *restrict w) {
 	if (!w->raw) ITER_KEEP_END;
 }
+/*Whether reading a frame's rows or columns runs perl code: the container is
+tied, or one of its values is a tied scalar.*/
+static bool frame_has_magic(pTHX_ SV *f) { // no restrict: perl-managed
+	if (HV_IS_TIED(f)) return TRUE;
+	if (SvTYPE(f) == SVt_PVAV) {
+		for (SSize_t i = 0; i <= AvFILLp((AV *)f); i++)
+			if (AvARRAY((AV *)f)[i] && SvGMAGICAL(AvARRAY((AV *)f)[i])) return TRUE;
+		return FALSE;
+	}
+	bool magic = FALSE;
+	view_walk w;
+	view_walk_begin(aTHX_ &w, (HV *)f, TRUE);
+	for (HE *he; !magic && (he = view_walk_next(aTHX_ &w)) != NULL; ) magic = cBOOL(SvGMAGICAL(HeVAL(he)));
+	view_walk_end(aTHX_ &w);
+	return magic;
+}
 /*What kind of frame a hash is, and how many rows it has if it is a HoA.
 
 A hash with an array among its values is a HoA; failing that, one with a hash
@@ -33144,50 +33423,44 @@ SV *_cols_select(df, shape, spec)
 	n = av_len(spec_av) + 1;
 	if (shape == 3) { // AoA
 		IV *idx; Newx(idx, n > 0 ? n : 1, IV);
+		SAVEFREEPV(idx);
 		for (i = 0; i < n; i++) { SV **e = av_fetch(spec_av, i, 0); idx[i] = SvIV(*e); }
 		AV *src = (AV *)SvRV(df); SSize_t R = av_len(src) + 1;
-		AV *out = newAV(); if (R > 0) av_extend(out, R - 1);
+		AV *out = (AV *)sv_2mortal((SV *)newAV()); if (R > 0) av_extend(out, R - 1);
 		for (i = 0; i < R; i++) {
-			SV **rp = av_fetch(src, i, 0); AV *inner;
-			if (rp && *rp && SvROK(*rp) && SvTYPE(SvRV(*rp)) == SVt_PVAV)
-				inner = rowA_select(aTHX_ (AV *)SvRV(*rp), idx, n);
-			else
-				inner = rowA_select(aTHX_ NULL, idx, n);
+			SV **rp = av_fetch(src, i, 0); AV *inner = newAV(), *row = NULL; // row: NULL = not an array
+			if (rp && *rp && SvROK(*rp) && SvTYPE(SvRV(*rp)) == SVt_PVAV) row = (AV *)SvRV(*rp);
 			av_store(out, i, newRV_noinc((SV *)inner));
+			rowA_select(aTHX_ inner, row, idx, n);
 		}
-		Safefree(idx);
-		retval = sv_2mortal(newRV_noinc((SV *)out));
+		retval = sv_2mortal(newRV_inc((SV *)out));
 	} else {
 		SV **keys; Newx(keys, n > 0 ? n : 1, SV *);
+		SAVEFREEPV(keys);
 		for (i = 0; i < n; i++) { SV **e = av_fetch(spec_av, i, 0); keys[i] = *e; }
 		if (shape == 1) { // AoH
 			AV *src = (AV *)SvRV(df); SSize_t R = av_len(src) + 1;
-			AV *out = newAV(); if (R > 0) av_extend(out, R - 1);
+			AV *out = (AV *)sv_2mortal((SV *)newAV()); if (R > 0) av_extend(out, R - 1);
 			for (i = 0; i < R; i++) {
-				SV **rp = av_fetch(src, i, 0); HV *inner;
-				if (rp && *rp && SvROK(*rp) && SvTYPE(SvRV(*rp)) == SVt_PVHV)
-					inner = row_select(aTHX_ (HV *)SvRV(*rp), keys, n);
-				else
-					inner = row_select(aTHX_ NULL, keys, n);
+				SV **rp = av_fetch(src, i, 0); HV *inner = newHV(), *row = NULL; // row: NULL = not a hash
+				if (rp && *rp && SvROK(*rp) && SvTYPE(SvRV(*rp)) == SVt_PVHV) row = (HV *)SvRV(*rp);
 				av_store(out, i, newRV_noinc((SV *)inner));
+				row_select(aTHX_ inner, row, keys, n);
 			}
-			retval = sv_2mortal(newRV_noinc((SV *)out));
+			retval = sv_2mortal(newRV_inc((SV *)out));
 		} else { // HoH
-			HV *src = (HV *)SvRV(df); HV *out = newHV();
+			HV *src = (HV *)SvRV(df); HV *out = (HV *)sv_2mortal((SV *)newHV());
 			ITER_KEEP_BEGIN(src);
 			hv_iterinit(src); HE *he;
 			while ((he = hv_iternext(src))) {
-				SV *rv = he_val(aTHX_ src, he); HV *inner; //HeVAL() is never filled in for a tied frame
-				if (rv && SvROK(rv) && SvTYPE(SvRV(rv)) == SVt_PVHV)
-					inner = row_select(aTHX_ (HV *)SvRV(rv), keys, n);
-				else
-					inner = row_select(aTHX_ NULL, keys, n);
+				SV *rv = he_val(aTHX_ src, he); //HeVAL() is never filled in for a tied frame
+				HV *inner = newHV(), *row = rv && SvROK(rv) && SvTYPE(SvRV(rv)) == SVt_PVHV ? (HV *)SvRV(rv) : NULL;
 				fr_store_he(aTHX_ out, he, newRV_noinc((SV *)inner)); //keeps a WASUTF8 key's UTF-8 flag; a tied entry's key is an SV
+				row_select(aTHX_ inner, row, keys, n);
 			}
 			ITER_KEEP_END;
-			retval = sv_2mortal(newRV_noinc((SV *)out));
+			retval = sv_2mortal(newRV_inc((SV *)out));
 		}
-		Safefree(keys);
 	}
 	RETVAL = SvREFCNT_inc(retval);
 }
@@ -33207,30 +33480,26 @@ _cols_drop(df, shape, dropset)
 	drop_hv = (HV *)SvRV(dropset);
 	if (shape == 1) { // AoH
 		AV *src = (AV *)SvRV(df); SSize_t R = av_len(src) + 1;
-		AV *out = newAV(); if (R > 0) av_extend(out, R - 1);
+		AV *out = (AV *)sv_2mortal((SV *)newAV()); if (R > 0) av_extend(out, R - 1);
 		for (i = 0; i < R; i++) {
-			SV **rp = av_fetch(src, i, 0); HV *inner;
-			if (rp && *rp && SvROK(*rp) && SvTYPE(SvRV(*rp)) == SVt_PVHV)
-				inner = row_drop(aTHX_ (HV *)SvRV(*rp), drop_hv);
-			else
-				inner = row_drop(aTHX_ NULL, drop_hv);
+			SV **rp = av_fetch(src, i, 0); HV *inner = newHV(), *row = NULL; // row: NULL = not a hash
+			if (rp && *rp && SvROK(*rp) && SvTYPE(SvRV(*rp)) == SVt_PVHV) row = (HV *)SvRV(*rp);
 			av_store(out, i, newRV_noinc((SV *)inner));
+			row_drop(aTHX_ inner, row, drop_hv);
 		}
-		retval = sv_2mortal(newRV_noinc((SV *)out));
+		retval = sv_2mortal(newRV_inc((SV *)out));
 	} else { // HoH
-		HV *src = (HV *)SvRV(df); HV *out = newHV();
+		HV *src = (HV *)SvRV(df); HV *out = (HV *)sv_2mortal((SV *)newHV());
 		ITER_KEEP_BEGIN(src);
 		hv_iterinit(src); HE *he;
 		while ((he = hv_iternext(src))) {
-			SV *rv = he_val(aTHX_ src, he); HV *inner; //HeVAL() is never filled in for a tied frame
-			if (rv && SvROK(rv) && SvTYPE(SvRV(rv)) == SVt_PVHV)
-				inner = row_drop(aTHX_ (HV *)SvRV(rv), drop_hv);
-			else
-				inner = row_drop(aTHX_ NULL, drop_hv);
+			SV *rv = he_val(aTHX_ src, he); //HeVAL() is never filled in for a tied frame
+			HV *inner = newHV(), *row = rv && SvROK(rv) && SvTYPE(SvRV(rv)) == SVt_PVHV ? (HV *)SvRV(rv) : NULL;
 			fr_store_he(aTHX_ out, he, newRV_noinc((SV *)inner)); //keeps a WASUTF8 key's UTF-8 flag; a tied entry's key is an SV
+			row_drop(aTHX_ inner, row, drop_hv);
 		}
 		ITER_KEEP_END;
-		retval = sv_2mortal(newRV_noinc((SV *)out));
+		retval = sv_2mortal(newRV_inc((SV *)out));
 	}
 	RETVAL = SvREFCNT_inc(retval);
 }
@@ -33250,30 +33519,26 @@ _cols_rename(df, shape, map)
 	map_hv = (HV *)SvRV(map);
 	if (shape == 1) { // AoH
 		AV *src = (AV *)SvRV(df); SSize_t R = av_len(src) + 1;
-		AV *out = newAV(); if (R > 0) av_extend(out, R - 1);
+		AV *out = (AV *)sv_2mortal((SV *)newAV()); if (R > 0) av_extend(out, R - 1);
 		for (i = 0; i < R; i++) {
-			SV **rp = av_fetch(src, i, 0); HV *inner;
-			if (rp && *rp && SvROK(*rp) && SvTYPE(SvRV(*rp)) == SVt_PVHV)
-				inner = row_rename(aTHX_ (HV *)SvRV(*rp), map_hv);
-			else
-				inner = row_rename(aTHX_ NULL, map_hv);
+			SV **rp = av_fetch(src, i, 0); HV *inner = newHV(), *row = NULL; // row: NULL = not a hash
+			if (rp && *rp && SvROK(*rp) && SvTYPE(SvRV(*rp)) == SVt_PVHV) row = (HV *)SvRV(*rp);
 			av_store(out, i, newRV_noinc((SV *)inner));
+			row_rename(aTHX_ inner, row, map_hv);
 		}
-		retval = sv_2mortal(newRV_noinc((SV *)out));
+		retval = sv_2mortal(newRV_inc((SV *)out));
 	} else { // HoH
-		HV *src = (HV *)SvRV(df); HV *out = newHV();
+		HV *src = (HV *)SvRV(df); HV *out = (HV *)sv_2mortal((SV *)newHV());
 		ITER_KEEP_BEGIN(src);
 		hv_iterinit(src); HE *he;
 		while ((he = hv_iternext(src))) {
-			SV *rv = he_val(aTHX_ src, he); HV *inner; //HeVAL() is never filled in for a tied frame
-			if (rv && SvROK(rv) && SvTYPE(SvRV(rv)) == SVt_PVHV)
-				inner = row_rename(aTHX_ (HV *)SvRV(rv), map_hv);
-			else
-				inner = row_rename(aTHX_ NULL, map_hv);
+			SV *rv = he_val(aTHX_ src, he); //HeVAL() is never filled in for a tied frame
+			HV *inner = newHV(), *row = rv && SvROK(rv) && SvTYPE(SvRV(rv)) == SVt_PVHV ? (HV *)SvRV(rv) : NULL;
 			fr_store_he(aTHX_ out, he, newRV_noinc((SV *)inner)); //keeps a WASUTF8 key's UTF-8 flag; a tied entry's key is an SV
+			row_rename(aTHX_ inner, row, map_hv);
 		}
 		ITER_KEEP_END;
-		retval = sv_2mortal(newRV_noinc((SV *)out));
+		retval = sv_2mortal(newRV_inc((SV *)out));
 	}
 	RETVAL = SvREFCNT_inc(retval);
 }
@@ -33296,7 +33561,7 @@ _aoh_key_union(df)
 {
 	src   = (AV *)SvRV(df);
 	SSize_t R = av_len(src) + 1;
-	out   = newAV();
+	out   = (AV *)sv_2mortal((SV *)newAV()); // mortal, so a FETCH that dies frees it
 	seen  = (HV *)sv_2mortal((SV *)newHV());
 	for (SSize_t i = 0; i < R; i++) {
 		SV *rv = av_row_at(aTHX_ src, i);
@@ -33321,10 +33586,75 @@ _aoh_key_union(df)
 		}
 		view_walk_end(aTHX_ &w);
 	}
-	RETVAL = newRV_noinc((SV *)out);
+	RETVAL = newRV_inc((SV *)out);
 }
   OUTPUT:
 	RETVAL
+
+SV *
+_cell(row, key)
+	SV *row
+	SV *key
+	CODE:
+		/*$row->{$key} or $row->[$key], as a copy. Perl's own read of a tied
+		cell leaks before 5.18 when its FETCH dies; see OLD_PERL in LikeR.pm.*/
+		if (!SvROK(row) || (SvTYPE(SvRV(row)) != SVt_PVHV && SvTYPE(SvRV(row)) != SVt_PVAV))
+			croak("_cell: not a hash or array ref");
+		if (SvTYPE(SvRV(row)) == SVt_PVHV) {
+			HE *he = hv_fetch_ent((HV *)SvRV(row), key, 0, 0);
+			RETVAL = he ? sv_copy_once(aTHX_ HeVAL(he)) : newSV(0);
+		} else {
+			SV **ep = av_fetch((AV *)SvRV(row), (SSize_t)SvIV(key), 0);
+			RETVAL = ep && *ep ? sv_copy_once(aTHX_ *ep) : newSV(0);
+		}
+	OUTPUT:
+		RETVAL
+
+SV *
+_push_cells(dst, src)
+	SV *dst
+	SV *src
+	CODE:
+		/*push @$dst, @$src, and returns $dst. Perl's own push leaks the copy
+		of a tied cell whose FETCH dies before 5.18. dst is a plain array of the
+		caller's; src may be tied.*/
+		if (!SvROK(dst) || SvTYPE(SvRV(dst)) != SVt_PVAV || !SvROK(src) || SvTYPE(SvRV(src)) != SVt_PVAV)
+			croak("_push_cells: both arguments must be array refs");
+		cf_copy_col(aTHX_ (AV *)SvRV(src), (AV *)SvRV(dst));
+		RETVAL = newSVsv(dst);
+	OUTPUT:
+		RETVAL
+
+SV *
+_untied(...)
+	CODE:
+	{
+		/*A frame that is tied, or that holds a tied scalar, as a plain copy of
+		it; anything else, as it is. Each pass over a tied frame -- _df_shape, _present_keys, the XS read --
+		FETCHes every row or column again, so a read-only function copies it
+		once, here, and makes its passes over the copy. The copy holds the same
+		row and column references, and is not blessed. Only for functions that
+		leave the frame unchanged: one that writes to it must write to the frame
+		it was given.
+
+		A blessed tied frame is returned as it is unless a second, true argument
+		is given, because ref() does not see a frame in it.
+
+		In C because perl's own { %$df } leaks before 5.18 when a FETCH dies.*/
+		if (items < 1 || items > 2)
+			croak("Usage: Stats::LikeR::_untied(df [, blessed_too])");
+		SV *df = ST(0); // no restrict: perl-managed
+		const bool blessed_too = items > 1 && SvTRUE(ST(1));
+		SV *f = SvROK(df) ? SvRV(df) : NULL;
+		if (f && (SvTYPE(f) == SVt_PVHV || SvTYPE(f) == SVt_PVAV)
+		    && (blessed_too || !SvOBJECT(f)) && frame_has_magic(aTHX_ f))
+			RETVAL = newRV_inc(untie_plain(aTHX_ f));
+		else
+			RETVAL = newSVsv(df);
+	}
+	OUTPUT:
+		RETVAL
+
 
  # _df_shape($df [, $caller]) -- 'AoA', 'AoH', 'HoA' or 'HoH', the shape the
  # frame functions written in Perl branch on.  An array is an AoA or an AoH by
@@ -36838,8 +37168,10 @@ SV *cfilter(...)
    na => 'omit'           - single-column funcs (sd) get defined cells
    against => 'col'       - two-column funcs (cor): the predicate gets
                             ($col, $ref) over rows defined in BOTH.
-Every option is checked before anything is allocated, and every container
-allocated after that is mortal, so a croak -- cfilter's own, or one thrown by
+Whatever is read after the table is copied here: a tied table's FETCH, or the
+predicate, can change the caller's variables.
+Every option is checked before the table is read, and every container allocated
+here is mortal, so a croak -- cfilter's own, or one thrown by
 the predicate -- frees it instead of leaking a copy of the table.*/
 		if (items < 1) usage_croak(aTHX_ "cfilter", "expected a table and keep or remove");
 		SV *data = ST(0);
@@ -36854,7 +37186,7 @@ the predicate -- frees it instead of leaking a copy of the table.*/
 			else if (ol == 6 && memEQ(oname, "remove", 6)) remove_sv = oval;
 			else if (ol == 2 && memEQ(oname, "na", 2)) na_sv = oval;
 			else if (ol == 7 && memEQ(oname, "against", 7)) against_sv = oval;
-			else usage_croak(aTHX_ "cfilter", "unknown option '%s'", oname);
+			else usage_croak(aTHX_ "cfilter", "unknown option '%" SVf "'", SVfARG(ST(oi)));
 		}
 		if (keep_sv && remove_sv) usage_croak(aTHX_ "cfilter", "give either keep or remove, not both");
 		if (!keep_sv && !remove_sv) usage_croak(aTHX_ "cfilter", "need a keep or remove argument");
@@ -36862,21 +37194,35 @@ the predicate -- frees it instead of leaking a copy of the table.*/
 		SV *sel = removing ? remove_sv : keep_sv;
 		/* classify the selector: array ref of names, a qr// name pattern, or a
 		 value predicate.*/
-		bool by_name = FALSE, by_regex = 0;
+		bool by_name = FALSE, by_regex = 0, takes_name = TRUE; // takes_name: the predicate gets the column's name last
 		SV *cv_sv = NULL;
-		if (SvROK(sel) && SvTYPE(SvRV(sel)) == SVt_PVAV) by_name = 1;
-		else if (SvRXOK(sel)) by_regex = 1;
+		AV *names = NULL; // the listed names as strings, undef for an undefined entry
+		REGEXP *rx = NULL;
+		if (SvROK(sel) && SvTYPE(SvRV(sel)) == SVt_PVAV) {
+			AV *list = (AV*)SvRV(sel);
+			names = (AV*)sv_2mortal((SV*)newAV());
+			for (SSize_t i = 0; i <= av_len(list); i++) {
+				SV **ep = av_fetch(list, i, 0);
+				SV *e = ep && *ep ? sv_2mortal(sv_copy_once(aTHX_ *ep)) : &PL_sv_undef;
+				SV *str = newSV(0);
+				av_push(names, str);
+				if (SvOK(e)) sv_copypv(str, e); // an object's "" runs once
+			}
+			by_name = 1;
+		}
+		else if (SvRXOK(sel)) {
+			if (!SvROK(sel)) sel = sv_mortalcopy(sel); // ${qr//}: the caller's variable is the regexp
+			rx = SvRX(sel);
+			by_regex = 1;
+		}
 		else if ((SvROK(sel) && SvTYPE(SvRV(sel)) == SVt_PVCV) || (SvOK(sel) && !SvROK(sel))) {
 			if (SvROK(sel)) cv_sv = SvRV(sel);
 			else {
-				STRLEN nl;
-				const char *name = SvPV(sel, nl);
-				SV *fq = strstr(name, "::") ? newSVpvn(name, nl) : newSVpvf("Stats::LikeR::%s", name);
-				CV *cv = get_cv(SvPV_nolen(fq), 0);
-				SvREFCNT_dec(fq);
-				if (!cv) usage_croak(aTHX_ "cfilter", "unknown function '%s'", name);
-				cv_sv = (SV*)cv;
+				cv_sv = (SV*)cv_by_name(aTHX_ sel);
+				if (!cv_sv) usage_croak(aTHX_ "cfilter", "unknown function '%" SVf "'", SVfARG(sel));
+				(void)sv_2mortal(SvREFCNT_inc_simple_NN(cv_sv)); // held: the sub can redefine its own name
 			}
+			takes_name = cf_takes_name(aTHX_ (CV*)cv_sv);
 		}
 		else usage_croak(aTHX_ "cfilter", "keep/remove must be an array ref of column names, a qr// regex, or a code ref / function name");
 		bool predicate = !by_name && !by_regex;
@@ -36892,99 +37238,71 @@ the predicate -- frees it instead of leaking a copy of the table.*/
 		if (!predicate && (na_sv || against_sv)) usage_croak(aTHX_ "cfilter", "na/against only apply to a predicate selector");
 		if (against_sv && na_sv) usage_croak(aTHX_ "cfilter", "give na or against, not both");
 		if (against_sv && (!SvOK(against_sv) || SvROK(against_sv))) usage_croak(aTHX_ "cfilter", "against must be a column name (string)");
+		if (against_sv) {
+			SV *str = sv_newmortal();
+			sv_copypv(str, against_sv);
+			against_sv = str;
+		}
  // 1. detect the data shape.
 		if (!SvROK(data)) usage_croak(aTHX_ "cfilter", "data must be a reference");
-		data = frame_untied(aTHX_ data, 0); //a tied frame's columns were FETCHed once per pass over it
 		SV *rv = SvRV(data);
-		/* this scope lasts until the result is built: its LEAVE is what puts back
-		 the iterator of a hash the caller passed in (see iter_keep).*/
+		if (SvTYPE(rv) != SVt_PVAV && SvTYPE(rv) != SVt_PVHV) usage_croak(aTHX_ "cfilter", "data must be an array ref or hash ref");
+		/* this scope frees the scratch tables below before the caller's
+		 statement ends.*/
 		ENTER;
-		short int kind; // 0 = array-of-hashes, 1 = hash-of-arrays, 2 = hash-of-hashes, -1 = none of these
-		if (SvTYPE(rv) == SVt_PVAV) kind = 0;
-		else if (SvTYPE(rv) == SVt_PVHV) {
-			HV *h = (HV*)rv;
-			iter_keep(aTHX_ h);
-			hv_iterinit(h);
-			HE *fe = hv_iternext(h);
-			kind = 2; // also for an empty hash
-			if (fe) {
-				SV *fv = hv_iterval(h, fe);
-				SvGETMAGIC(fv); // a tied hash's value is only fetched here
-				if (SvROK(fv) && SvTYPE(SvRV(fv)) == SVt_PVAV) kind = 1;
-				else if (!SvROK(fv) || SvTYPE(SvRV(fv)) != SVt_PVHV) kind = -1; // -1 = neither: croaks below
-				/* finish a tied walk rather than restart it: perl before 5.18 does
-				 not mark the entry a tied iterator holds for freeing, so the next
-				 hv_iterinit() leaked it and its key (t/cfilter.t's tied leak test
-				 failed on 5.10.1, 5.12.5 and 5.16.3). This only calls NEXTKEY.*/
-				if (SvRMAGICAL(h) && mg_find((SV*)h, PERL_MAGIC_tied))
-					while (hv_iternext(h)) {}
-			}
-			if (kind < 0) croak("cfilter: hash values must be array refs (HoA) or hash refs (HoH)");
-		} else usage_croak(aTHX_ "cfilter", "data must be an array ref or hash ref");
-/*2. the column universe, in first-seen order. A predicate also gets a
- snapshot of the table's containers: `srcs` holds a reference to each HoA
- column (aligned with colnames), `rows` one to each AoH/HoH row. Columns are
- built from it one at a time in step 3, so a predicate that rewrites the
- caller's data cannot hand a later column a freed or non-hash row, nor shift
- it against the `against` column. Selecting by name needs neither.*/
+		SAVETMPS;
+		bool tied = FALSE; // the frame or one of its values is tied or, for a predicate, so is a row, column or cell
+		AV *keys = (AV*)sv_2mortal((SV*)newAV()); // a hash frame's keys, aligned with cons
+		AV *cons = (AV*)sv_2mortal((SV*)newAV()); // a reference to each HoA column or AoH/HoH row
+		const short int kind = cf_frame(aTHX_ rv, -1, keys, cons, &tied); // 0 = array-of-hashes, 1 = hash-of-arrays, 2 = hash-of-hashes
+/*2. the column universe, in first-seen order. Columns are built for a
+ predicate from cons, one at a time in step 3, so a predicate that rewrites the
+ caller's data cannot hand a later column a freed or non-hash row, nor shift it
+ against the `against` column. For a predicate, every tied row, column or cell
+ is copied here, before the first call; the other selectors only read a cell to
+ return it.*/
 		HV *universe = (HV*)sv_2mortal((SV*)newHV()); // column name -> yes
-		AV *colnames = (AV*)sv_2mortal((SV*)newAV()); // the same names, in first-seen order
-		AV *srcs = NULL, *rows = NULL; // NULL = no snapshot (selecting by name)
-		SSize_t nrows = 0; // a predicate's column length: the longest HoA column, or the row count
+		AV *colnames = keys; // the same names, in first-seen order; for a HoA they are the frame's keys
+		HV *copies = (HV*)sv_2mortal((SV*)newHV()); // see cf_untie()
+		AV *held = (AV*)sv_2mortal((SV*)newAV());
+		const SSize_t ncons = av_len(cons) + 1;
+		SSize_t nrows = ncons; // a predicate's column length: the longest HoA column, or the row count
 		if (kind == 1) {
-			HV *h = (HV*)rv;
-			if (predicate) srcs = (AV*)sv_2mortal((SV*)newAV());
-			hv_iterinit(h);
-			for (HE *e; (e = hv_iternext(h)) != NULL; ) {
-				SV *val = hv_iterval(h, e);
-				SvGETMAGIC(val);
-				if (!SvROK(val) || SvTYPE(SvRV(val)) != SVt_PVAV) croak("cfilter: every value must be an array ref (hash of arrays)");
-				SV *ck = hv_iterkeysv(e);
-				(void)hv_store_ent(universe, ck, SvREFCNT_inc_simple_NN(&PL_sv_yes), 0);
-				av_push(colnames, newSVsv(ck));
-				if (srcs) {
-					SSize_t len = av_len((AV*)SvRV(val)) + 1;
-					if (len > nrows) nrows = len;
-					av_push(srcs, newRV_inc(SvRV(val)));
+			nrows = 0;
+			for (SSize_t c = 0; c < ncons; c++) {
+				(void)hv_store_ent(universe, AvARRAY(keys)[c], SvREFCNT_inc_simple_NN(&PL_sv_yes), 0);
+				if (!predicate) continue;
+				if (cf_col_tied(aTHX_ (AV*)SvRV(AvARRAY(cons)[c]))) {
+					tied = TRUE;
+					cf_untie(aTHX_ cons, c, copies, held);
 				}
+				const SSize_t len = av_len((AV*)SvRV(AvARRAY(cons)[c])) + 1;
+				if (len > nrows) nrows = len;
 			}
 		} else {
-			if (predicate) rows = (AV*)sv_2mortal((SV*)newAV());
-			if (kind == 0) {
-				AV *a = (AV*)rv;
-				SSize_t n = av_len(a) + 1;
-				for (SSize_t r = 0; r < n; r++) {
-					SV **ep = av_fetch(a, r, 0);
-					if (ep && *ep) SvGETMAGIC(*ep);
-					if (!ep || !*ep || !SvROK(*ep) || SvTYPE(SvRV(*ep)) != SVt_PVHV) croak("cfilter: array elements must be hash refs (array of hashes)");
-					cf_union(aTHX_ (HV*)SvRV(*ep), universe, colnames);
-					if (rows) av_push(rows, newRV_inc(SvRV(*ep)));
+			colnames = (AV*)sv_2mortal((SV*)newAV());
+			for (SSize_t r = 0; r < ncons; r++) {
+				if (predicate && HV_IS_TIED(SvRV(AvARRAY(cons)[r]))) {
+					tied = TRUE;
+					cf_untie(aTHX_ cons, r, copies, held);
 				}
-			} else {
-				HV *h = (HV*)rv;
-				hv_iterinit(h);
-				for (HE *e; (e = hv_iternext(h)) != NULL; ) {
-					SV *val = hv_iterval(h, e);
-					SvGETMAGIC(val);
-					if (!SvROK(val) || SvTYPE(SvRV(val)) != SVt_PVHV) croak("cfilter: every value must be a hash ref (hash of hashes)");
-					cf_union(aTHX_ (HV*)SvRV(val), universe, colnames);
-					if (rows) av_push(rows, newRV_inc(SvRV(val)));
+				if (cf_union(aTHX_ (HV*)SvRV(AvARRAY(cons)[r]), universe, colnames) && predicate) {
+					tied = TRUE;
+					cf_untie(aTHX_ cons, r, copies, held);
 				}
 			}
-			if (rows) nrows = av_len(rows) + 1;
 		}
-		SSize_t nc = av_len(colnames) + 1;
+		const SSize_t nc = av_len(colnames) + 1;
  // 3. decide which columns to keep.
 		HV *keepset = (HV*)sv_2mortal((SV*)newHV());
 		if (by_name) {
-			AV *names = (AV*)SvRV(sel);
 			HV *listed = (HV*)sv_2mortal((SV*)newHV());
 			SSize_t n = av_len(names) + 1;
 			for (SSize_t i = 0; i < n; i++) {
-				SV **ep = av_fetch(names, i, 0);
-				if (!ep || !*ep || !SvOK(*ep)) croak("cfilter: column list contains an undefined entry");
-				if (!hv_exists_ent(universe, *ep, 0)) croak("cfilter: column '%s' not found in data", SvPV_nolen(*ep));
-				(void)hv_store_ent(listed, *ep, SvREFCNT_inc_simple_NN(&PL_sv_yes), 0);
+				SV *want = AvARRAY(names)[i];
+				if (!SvOK(want)) croak("cfilter: column list contains an undefined entry");
+				if (!hv_exists_ent(universe, want, 0)) croak("cfilter: column '%" SVf "' not found in data", SVfARG(want));
+				(void)hv_store_ent(listed, want, SvREFCNT_inc_simple_NN(&PL_sv_yes), 0);
 			}
 			for (SSize_t c = 0; c < nc; c++) {
 				SV *ck = AvARRAY(colnames)[c];
@@ -36994,7 +37312,6 @@ the predicate -- frees it instead of leaking a copy of the table.*/
 		} else if (by_regex) {
 			/* name pattern: keep/drop each column by matching its name against
 			 the compiled qr//. No data is inspected, so na/against don't apply.*/
-			REGEXP *rx = SvRX(sel);
 			for (SSize_t c = 0; c < nc; c++) {
 				SV *ck = AvARRAY(colnames)[c];
 				STRLEN len;
@@ -37010,101 +37327,78 @@ the predicate -- frees it instead of leaking a copy of the table.*/
 	 (plus `against`) rather than a second copy of the whole table.*/
 			AV *ref_av = NULL; // the `against` column, nrows long; NULL = not comparing
 			if (against_sv) {
-				if (!hv_exists_ent(universe, against_sv, 0)) croak("cfilter: against column '%s' not found in data", SvPV_nolen(against_sv));
-				AV *ref_src = NULL; // the HoA column; NULL = row-major, read through `rows`
-				if (kind == 1) {
-					HE *he = hv_fetch_ent((HV*)rv, against_sv, 0, 0); // before any predicate runs, so still the step-2 AV
-					SvGETMAGIC(HeVAL(he));
-					ref_src = (AV*)SvRV(HeVAL(he));
-				}
-				ref_av = cf_column(aTHX_ ref_src, rows, against_sv, nrows, FALSE);
+				if (!hv_exists_ent(universe, against_sv, 0)) croak("cfilter: against column '%" SVf "' not found in data", SVfARG(against_sv));
+				AV *ref_src = NULL; // the HoA column; NULL = row-major, read through `cons`
+				for (SSize_t c = 0; kind == 1 && c < nc; c++)
+					if (sv_eq(AvARRAY(colnames)[c], against_sv)) ref_src = (AV*)SvRV(AvARRAY(cons)[c]);
+				ref_av = cf_column(aTHX_ ref_src, cons, against_sv, nrows, FALSE);
 			}
 			for (SSize_t c = 0; c < nc; c++) {
 				SV *ck = AvARRAY(colnames)[c];
-				AV *src = srcs ? (AV*)SvRV(AvARRAY(srcs)[c]) : NULL; // NULL = row-major
+				AV *src = kind == 1 ? (AV*)SvRV(AvARRAY(cons)[c]) : NULL; // NULL = row-major
 				bool pass;
 				ENTER;
 				SAVETMPS;
 				if (ref_av) {// two columns, pairwise complete: rows defined in BOTH
 					AV *a1 = (AV*)sv_2mortal((SV*)newAV()), *a2 = (AV*)sv_2mortal((SV*)newAV());
 					for (SSize_t r = 0; r < nrows; r++) {
-						SV *cell = cf_cell(aTHX_ src, rows, ck, r), *ref = AvARRAY(ref_av)[r];
+						SV *cell = cf_cell(aTHX_ src, cons, ck, r), *ref = AvARRAY(ref_av)[r];
 						if (cell && SvOK(cell) && SvOK(ref)) {
 							av_push(a1, cf_dup(aTHX_ cell));
 							av_push(a2, cf_dup(aTHX_ ref)); // a copy: the predicate may write to $_[1]
 						}
 					}
-					pass = cf_pred(aTHX_ cv_sv, a1, a2, ck);
+					pass = cf_pred(aTHX_ cv_sv, a1, a2, takes_name ? ck : NULL);
 				} else {
-					pass = cf_pred(aTHX_ cv_sv, cf_column(aTHX_ src, rows, ck, nrows, na_omit), NULL, ck);
+					pass = cf_pred(aTHX_ cv_sv, cf_column(aTHX_ src, cons, ck, nrows, na_omit), NULL, takes_name ? ck : NULL);
 				}
 				FREETMPS;
 				LEAVE;
 				if (removing ? !pass : pass) (void)hv_store_ent(keepset, ck, SvREFCNT_inc_simple_NN(&PL_sv_yes), 0);
 			}
 		}
-/*4. rebuild the data in its original shape with only the kept columns. This
- reads the caller's data afresh, which a predicate may have rewritten since
- step 2, so the shape is checked again rather than trusted: a row replaced by
- a plain scalar used to be dereferenced as a hash and crash. Each new
- container is stored in its parent before anything is copied into it, so a
- croak frees it along with the mortal result.*/
+/*4. rebuild the data in its original shape with only the kept columns. After a
+ predicate, which may have rewritten it, the table is read afresh and its shape
+ checked again rather than trusted: a row replaced by a plain scalar used to be
+ dereferenced as a hash and crash. A table with anything tied in it is not, so
+ that each value is FETCHed once. Each new container is stored in its parent before anything is
+ copied into it, so a croak frees it along with the mortal result.*/
+		if (predicate && !tied) {
+			keys = (AV*)sv_2mortal((SV*)newAV());
+			cons = (AV*)sv_2mortal((SV*)newAV());
+			(void)cf_frame(aTHX_ rv, kind, keys, cons, &tied);
+		}
+		const SSize_t nout = av_len(cons) + 1;
 		SV *out;
 		if (kind == 1) {
-			HV *outh = (HV*)sv_2mortal((SV*)newHV()), *h = (HV*)rv;
-			hv_iterinit(h);
-			for (HE *e; (e = hv_iternext(h)) != NULL; ) {
-				SV *ck = hv_iterkeysv(e);
+			HV *outh = (HV*)sv_2mortal((SV*)newHV());
+			for (SSize_t c = 0; c < nout; c++) {
+				SV *ck = AvARRAY(keys)[c];
 				if (!hv_exists_ent(keepset, ck, 0)) continue;
-				SV *val = hv_iterval(h, e);
-				SvGETMAGIC(val);
-				if (!SvROK(val) || SvTYPE(SvRV(val)) != SVt_PVAV) croak("cfilter: every value must be an array ref (hash of arrays)");
-				AV *src = (AV*)SvRV(val), *dst = newAV();
+				AV *dst = newAV();
 				(void)hv_store_ent(outh, ck, newRV_noinc((SV*)dst), 0);
-				SSize_t n = av_len(src) + 1;
-				if (n > 0) av_extend(dst, n - 1);
-				for (SSize_t i = 0; i < n; i++) {
-					SV **ep = av_fetch(src, i, 0);
-					av_push(dst, (ep && *ep) ? newSVsv(*ep) : newSV(0));
-				}
-			}
-			out = (SV*)outh;
-		} else if (kind == 2) {
-			HV *outh = (HV*)sv_2mortal((SV*)newHV()), *h = (HV*)rv;
-			hv_iterinit(h);
-			for (HE *e; (e = hv_iternext(h)) != NULL; ) {
-				SV *val = hv_iterval(h, e);
-				SvGETMAGIC(val);
-				if (!SvROK(val) || SvTYPE(SvRV(val)) != SVt_PVHV) croak("cfilter: every value must be a hash ref (hash of hashes)");
-				HV *nr = newHV();
-				ENTER;
-				SAVETMPS; // hv_iterkeysv()'s mortals, and the row's iterator: see cf_copy_row()
-				(void)hv_store_ent(outh, hv_iterkeysv(e), newRV_noinc((SV*)nr), 0);
-				cf_copy_row(aTHX_ (HV*)SvRV(val), nr, keepset);
-				FREETMPS;
-				LEAVE;
+				cf_copy_col(aTHX_ (AV*)SvRV(AvARRAY(cons)[c]), dst);
 			}
 			out = (SV*)outh;
 		} else {
-			AV *outa = (AV*)sv_2mortal((SV*)newAV()), *a = (AV*)rv;
-			SSize_t n = av_len(a) + 1;
-			if (n > 0) av_extend(outa, n - 1);
-			for (SSize_t r = 0; r < n; r++) {
-				SV **ep = av_fetch(a, r, 0);
-				if (ep && *ep) SvGETMAGIC(*ep);
-				if (!ep || !*ep || !SvROK(*ep) || SvTYPE(SvRV(*ep)) != SVt_PVHV) croak("cfilter: array elements must be hash refs (array of hashes)");
+			HV *outh = kind == 2 ? (HV*)sv_2mortal((SV*)newHV()) : NULL; // the HoH result; NULL = an AoH
+			AV *outa = kind == 2 ? NULL : (AV*)sv_2mortal((SV*)newAV());
+			if (outa && nout > 0) av_extend(outa, nout - 1);
+			for (SSize_t r = 0; r < nout; r++) {
 				HV *nr = newHV();
-				av_push(outa, newRV_noinc((SV*)nr));
+				if (outh) (void)hv_store_ent(outh, AvARRAY(keys)[r], newRV_noinc((SV*)nr), 0);
+				else av_push(outa, newRV_noinc((SV*)nr));
 				ENTER;
 				SAVETMPS; // hv_iterkeysv()'s mortals, and the row's iterator: see cf_copy_row()
-				cf_copy_row(aTHX_ (HV*)SvRV(*ep), nr, keepset);
+				cf_copy_row(aTHX_ (HV*)SvRV(AvARRAY(cons)[r]), nr, keepset);
 				FREETMPS;
 				LEAVE;
 			}
-			out = (SV*)outa;
+			out = outh ? (SV*)outh : (SV*)outa;
 		}
-		LEAVE;
 		RETVAL = newRV_inc(out); // out is mortal: this reference is what keeps it
+		FREETMPS;
+		LEAVE;
 	}
 	OUTPUT:
 		RETVAL
@@ -37219,7 +37513,7 @@ SV *hoh2hoa(...)
 		LEAVE;
  // 6. optional row-names column: the sorted labels under the requested name.
 		if (rn_sv) {
-			if (hv_exists_ent(out_hv, rn_sv, 0)) croak("hoh2hoa: row_names column '%s' collides with an existing column", SvPV_nolen(rn_sv));
+			if (hv_exists_ent(out_hv, rn_sv, 0)) croak("hoh2hoa: row_names column '%" SVf "' collides with an existing column", SVfARG(rn_sv));
 			AV *rn_av = newAV();
 			for (SSize_t r = 0; r < nrows; r++) av_push(rn_av, newSVsv(AvARRAY(rows_av)[r]));
 			(void)hv_store_ent(out_hv, rn_sv, newRV_noinc((SV*)rn_av), 0);
@@ -37315,7 +37609,7 @@ PPCODE:
 	iterator never fills in: every tied frame died here as neither HoA nor
 	HoH. The tied walk is then finished rather than restarted, because perl
 	before 5.18 leaks the entry a tied iterator holds when hv_iterinit()
-	cuts it short (see cfilter).*/
+	cuts it short (see HV_IS_TIED).*/
 		SV *v0 = hv_iterval(inhv, e0);
 		SvGETMAGIC(v0);
 		if (SvRMAGICAL(inhv) && mg_find((SV*)inhv, PERL_MAGIC_tied))
@@ -37771,12 +38065,8 @@ one.*/
 		    we end up with the CV to call as $cv->($col_a, $col_b).*/
 		if (SvROK(cmd) && SvTYPE(SvRV(cmd)) == SVt_PVCV) cv_sv = SvRV(cmd);
 		else if (SvOK(cmd) && !SvROK(cmd)) {
-			STRLEN nl;
-			const char *name = SvPV(cmd, nl);
-			SV *fq = strstr(name, "::") ? newSVpvn(name, nl) : newSVpvf("Stats::LikeR::%s", name);
-			CV *cv = get_cv(SvPV_nolen(fq), 0);
-			SvREFCNT_dec(fq);
-			if (!cv) usage_croak(aTHX_ "col2col", "unknown function '%s'", name);
+			CV *cv = cv_by_name(aTHX_ cmd);
+			if (!cv) usage_croak(aTHX_ "col2col", "unknown function '%" SVf "'", SVfARG(cmd));
 			cv_sv = (SV*)cv;
 		} else usage_croak(aTHX_ "col2col", "command must be a CODE ref or a function name");
  // 2. detect the data shape and build per-column value/defined tables.
@@ -37796,7 +38086,7 @@ one.*/
 				SvGETMAGIC(first); // a tied hash's value is only fetched here
 				/*finish a tied walk rather than restart it below: perl before 5.18
 				leaks the entry a tied iterator holds when hv_iterinit() cuts one
-				short (see cfilter)*/
+				short (see HV_IS_TIED)*/
 				if (HV_IS_TIED(h))
 					while (hv_iternext(h)) {}
 				ITER_KEEP_END;
@@ -37927,11 +38217,11 @@ one.*/
 				SV **ep = av_fetch(want, i, 0);
 				if (!ep || !*ep || !SvOK(*ep)) usage_croak(aTHX_ "col2col", "column list contains an undefined entry");
 				if (!c2c_mark(aTHX_ col_names, ncols, *ep, is_outer))
-					croak("col2col: column '%s' not found in data", SvPV_nolen(*ep));
+					croak("col2col: column '%" SVf "' not found in data", SVfARG(*ep));
 			}
 		} else if (!SvROK(cols_eff)) {
 			if (!c2c_mark(aTHX_ col_names, ncols, cols_eff, is_outer))
-				croak("col2col: column '%s' not found in data", SvPV_nolen(cols_eff));
+				croak("col2col: column '%" SVf "' not found in data", SVfARG(cols_eff));
 		} else usage_croak(aTHX_ "col2col", "cols must be a column name or an array ref of names");
 /*4. each selected column vs every other column. The two columns reach
  the block as @_ = ($col_a, $col_b); how undef is handled depends on
@@ -39263,7 +39553,7 @@ placeholder that is not yet a reference or a number.*/
 				SV *inner_sv = inner_he ? HeVAL(inner_he) : NULL;
 				if (inner_sv) SvGETMAGIC(inner_sv);
 				if (!inner_sv || !SvROK(inner_sv) || SvTYPE(SvRV(inner_sv)) != SVt_PVHV)
-					croak("chisq_test: row '%s' is not a hash reference", SvPV_nolen(*row_key_sv));
+					croak("chisq_test: row '%" SVf "' is not a hash reference", SVfARG(*row_key_sv));
 				HV *inner_hv = (HV *)sv_held(aTHX_ SvRV(inner_sv));
 				const size_t inner_n = hv_nkeys(aTHX_ inner_hv);
 				if (inner_n != c)
@@ -39334,7 +39624,7 @@ placeholder that is not yet a reference or a number.*/
 			for (unsigned j = 0; j < k; j++) {
 				SV **key_sv = av_fetch(key_av, j, 0);
 				SV *pv = hv_cell(aTHX_ p_hv, *key_sv);
-				if (!pv) croak("chisq_test: 'p' has no entry for '%s'", SvPV_nolen(*key_sv));
+				if (!pv) croak("chisq_test: 'p' has no entry for '%" SVf "'", SVfARG(*key_sv));
 				probs[j] = ct_prob(aTHX_ pv, "p{%" SVf "}", SVfARG(*key_sv));
 			}
 		} else {
@@ -40973,7 +41263,7 @@ SV *predict(...)
 							SV *ks = sv_mortalcopy(hv_iterkeysv(e));
 							hv_walk_out(aTHX_ hv);
 							for (size_t r = 0; r < i; r++) Safefree(row_names[r]); //not yet on the save stack
-							croak("predict: newdata HoH value for row '%s' is not a hash-ref", SvPV_nolen(ks));
+							croak("predict: newdata HoH value for row '%" SVf "' is not a hash-ref", SVfARG(ks));
 						}
 						row_names[i]  = rowname_dup(aTHX_ hv_iterkeysv(e));
 						row_hashes[i] = (HV*)rows_hold(aTHX_ held, SvRV(rv));
@@ -47976,7 +48266,7 @@ void p_adjust(...)
 				if (!cv || !SvROK(cv) || SvTYPE(SvRV(cv)) != SVt_PVAV) {
 					SV *ks = sv_mortalcopy(hv_iterkeysv(e));
 					hv_walk_out(aTHX_ hv);
-					croak("p_adjust: column '%s' of the HoA is not an ARRAY reference", SvPV_nolen(ks));
+					croak("p_adjust: column '%" SVf "' of the HoA is not an ARRAY reference", SVfARG(ks));
 				}
 				if (!pa_mark(aTHX_ want, kp, kl, HeUTF8(e))) continue;
 				AV *cav = (AV*)SvRV(cv);
@@ -50113,7 +50403,7 @@ CODE:
 		hv_iterinit(h_hv);
 		while ((he = hv_iternext(h_hv))) {
 			/*Bounded by the buffers the first pass sized, but a tied walk is run
-			out rather than cut short (see cfilter).*/
+			out rather than cut short (see HV_IS_TIED).*/
 			if (group_id == num_keys) continue;
 			// Re-checked: a tied hash FETCHes again, and need not answer the same.
 			SV *val = he_val(aTHX_ h_hv, he);
@@ -50832,12 +51122,12 @@ PPCODE:
 	for (SSize_t j = 0; j < nkeys; j++) {
 		SV *kn = AvARRAY(lkeys)[j];
 		if (!hv_exists_ent(Lseen, kn, 0))
-			croak("merge: left frame has no join column '%s'", SvPV_nolen(kn));
+			croak("merge: left frame has no join column '%" SVf "'", SVfARG(kn));
 	}
 	for (SSize_t j = 0; j < nkeys; j++) {
 		SV *kn = AvARRAY(rkeys)[j];
 		if (!hv_exists_ent(Rseen, kn, 0))
-			croak("merge: right frame has no join column '%s'", SvPV_nolen(kn));
+			croak("merge: right frame has no join column '%" SVf "'", SVfARG(kn));
 	}
  //key-name sets, to exclude keys from the data-column universe
 	HV *lkset = (HV *)sv_2mortal((SV *)newHV());
@@ -50873,7 +51163,7 @@ PPCODE:
 	for (SSize_t j = 0; j < nkeys; j++) {
 		SV *kn = AvARRAY(lkeys)[j];
 		if (hv_exists_ent(uni, kn, 0))
-			croak("merge: duplicate join column '%s'", SvPV_nolen(kn));
+			croak("merge: duplicate join column '%" SVf "'", SVfARG(kn));
 		(void)hv_store_ent(uni, kn, newSViv(1), 0);
 	}
 	for (SSize_t c = 0; c < nlc; c++) {
@@ -51100,7 +51390,7 @@ CODE:
  // Probe h_ref for inner structure
 	if (target_root_mode == 1) {
 		HV *h_hv = (HV *)SvRV(h_ref);
-		if (HV_IS_TIED(h_hv)) {// no buckets to scan: walk it, to the end (see cfilter)
+		if (HV_IS_TIED(h_hv)) {// no buckets to scan: walk it, to the end (see HV_IS_TIED)
 			ITER_KEEP_BEGIN(h_hv);
 			hv_iterinit(h_hv);
 			for (HE *e; (e = hv_iternext(h_hv)) != NULL; ) {
@@ -51548,7 +51838,7 @@ OUTPUT:
 	body;                                                                  \
 	if (!keep) { pass_filter = 0; break; }                                 \
 	}                                                                       \
-	/*a tied walk cut short is finished, not restarted (see cfilter)*/      \
+	/*a tied walk cut short is finished, not restarted (see HV_IS_TIED)*/      \
 	if (!pass_filter && HV_IS_TIED(_filter_hv))                             \
 	while (hv_iternext(_filter_hv)) {}                                     \
 	ITER_KEEP_END;                                                          \
@@ -51689,7 +51979,7 @@ loop breaks as soon as any sub returns false. Non-hashref args are skipped.*/
 					if (ct == SVt_PVAV) { is_hoa = 1; break; }
 				}
 			}
-			if (ce && HV_IS_TIED(data_hv)) //finish a tied walk cut short (see cfilter)
+			if (ce && HV_IS_TIED(data_hv)) //finish a tied walk cut short (see HV_IS_TIED)
 				while (hv_iternext(data_hv)) {}
 			ITER_KEEP_END;
 		}
@@ -51768,7 +52058,7 @@ loop breaks as soon as any sub returns false. Non-hashref args are skipped.*/
 					if (SvROK(rv2) && SvTYPE(SvRV(rv2)) == SVt_PVHV
 						&& hv_exists_ent((HV *)SvRV(rv2), fc, 0)) { found = 1; break; }
 				}
-				if (found && HV_IS_TIED(data_hv)) //finish a tied walk cut short (see cfilter)
+				if (found && HV_IS_TIED(data_hv)) //finish a tied walk cut short (see HV_IS_TIED)
 					while (hv_iternext(data_hv)) {}
 				ITER_KEEP_END;
 				if (!found) GROUP_BY_NO_COL(fc);
@@ -52697,7 +52987,7 @@ SV *hoa2hoh(...)
 				croak("hoa2hoh: key column '%s' has an undefined value at row %" UVuf,
 					SvPV_nolen(key), (UV)i);
 			if (hv_exists_ent(out, rowname, 0))
-				croak("hoa2hoh: duplicate row name '%s'", SvPV_nolen(rowname));
+				croak("hoa2hoh: duplicate row name '%" SVf "'", SVfARG(rowname));
 			/*stored before it is filled, and each cell fetched before it is
 			copied, as in hoa2aoh: a tied cell whose FETCH died leaked the row*/
 			row = newHV();
@@ -52840,7 +53130,7 @@ PPCODE:
 				is_hoh = 1; //a hash whose values are hashes => HoH
  //else leave is_aoh/is_hoh = 0 => HoA path below
 		}
-		if (he && HV_IS_TIED(src_hv)) //finish a tied walk rather than restart it (see cfilter)
+		if (he && HV_IS_TIED(src_hv)) //finish a tied walk rather than restart it (see HV_IS_TIED)
 			while (hv_iternext(src_hv)) {}
 		ITER_KEEP_END;
 	} else {// empty hash: is_aoh = is_hoh = 0 => HoA path yields []
@@ -53004,7 +53294,7 @@ PPCODE:
 
  //else leave is_aoh/is_hoh FALSE => HoA path below
 		}
-		if (he && HV_IS_TIED(src_hv)) //finish a tied walk rather than restart it (see cfilter)
+		if (he && HV_IS_TIED(src_hv)) //finish a tied walk rather than restart it (see HV_IS_TIED)
 			while (hv_iternext(src_hv)) {}
 		ITER_KEEP_END;
  // empty hash: is_aoh = is_hoh = FALSE => HoA path yields an empty list
