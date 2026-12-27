@@ -3930,6 +3930,37 @@ static int sweep_matrix_ols(NV *restrict A, size_t n, bool *restrict aliased) {
 	return rank;
 }
 
+/*b'V^-1 b, a Wald or score statistic, over the q entries of b and of the
+symmetric V (ld columns a row) that idx names, or the first q when it is NULL;
+an entry V does not identify is left out.
+
+Each entry is first divided by a power of two near its standard error.  That is
+exact and cancels, and keeps sweep_matrix_ols() from taking a variance below
+its absolute 1e-24 for a column of zeros: through 0.3508 ivreg()'s Wald test was
+0 for a response near 1e-12.*/
+static NV wald_quad(const NV *restrict V, size_t ld, const size_t *restrict idx, size_t q, const NV *restrict b) {
+	NV *restrict A, *restrict c, stat = 0.0;
+	int *restrict e; // int: what nv_frexp() and nv_ldexp() take
+	bool *restrict al;
+	Newx(A, q ? q * q : 1, NV); Newx(c, q ? q : 1, NV);
+	Newxz(e, q ? q : 1, int);   Newx(al, q ? q : 1, bool);
+	for (size_t j = 0; j < q; j++) {
+		const size_t k = idx ? idx[j] : j;
+		const NV v = V[k * ld + k];
+		if (v > 0.0 && nv_isfinite(v)) (void)nv_frexp(nv_sqrt(v), &e[j]);
+		c[j] = nv_ldexp(b[k], -e[j]);
+	}
+	for (size_t j = 0; j < q; j++)
+		for (size_t l = 0; l < q; l++)
+			A[j * q + l] = nv_ldexp(V[(idx ? idx[j] : j) * ld + (idx ? idx[l] : l)], -e[j] - e[l]);
+	sweep_matrix_ols(A, q, al);
+	for (size_t j = 0; j < q; j++)
+		for (size_t l = 0; l < q; l++)
+			if (!al[j] && !al[l]) stat += c[j] * A[j * q + l] * c[l];
+	Safefree(A); Safefree(c); Safefree(e); Safefree(al);
+	return stat;
+}
+
 /*hv_fetch() for a column or coefficient name taken from a formula.
 
 A formula's term is a char* whose bytes are UTF-8 when the formula SV carried
@@ -4888,24 +4919,43 @@ the coefficient's standard error as it does the coefficient, so a fit undoes it
 with nv_ldexp(beta[j], -e[j]).
 
 xmax[j] is the largest |x| in column j.  Returns NULL, which is nearly always,
-when every column is 0 or within 2**+-LM_EXP_MAX; otherwise p exponents on the
-save stack, 0 for a column that needs none.*/
+when every column is 0 or within 2**+-lim; otherwise p exponents on the save
+stack, 0 for a column that needs none.  lim is one of the three bounds here.*/
 #define LM_EXP_MAX 400 // 2**400 = 2.6e120; squared, times 1e60 of rows and weights, it still fits a double (2**1024)
-static int *lm_col_exps(pTHX_ const NV *restrict xmax, size_t p) {
+/*For a fit that sweeps X'X, or the variance of its coefficients, with
+sweep_matrix_ols(), which takes a pivot below 1e-24 for a zero column.  A
+column of 2**-60 was dropped that way through 0.3508, and a Wald test lost its
+coefficients at 2**40.  At 2**-21, the least a column left alone can reach, the
+smallest pivot the sweep's relative test (1e-10) keeps is 2.3e-23.*/
+#define LM_EXP_SWEEP 20
+/*For a random-effects column.  The search for theta starts at 1 and takes
+steps of 1e-3 for a theta below 1e-3, and theta is in units of 1/column.
+Measured 2026-12-27: glmer()'s random-slope standard errors were off by 2e-5
+for a column reaching 80 and 2e-3 at 320, and lmer()'s degrees of freedom by a
+factor of 3 at 5000, against 1e-10 and 1e-7 for a column reaching 5.*/
+#define LM_EXP_RANEF 4
+static int *lm_col_exps(pTHX_ const NV *restrict xmax, size_t p, int lim) { // int: compared with nv_frexp()'s
 	int *e = NULL; // int: what nv_frexp() and nv_ldexp() take
 	for (size_t j = 0; j < p; j++) {
 		int k = 0;
 		if (xmax[j] == 0.0) continue;
 		(void)nv_frexp(xmax[j], &k);
-		if (k >= -LM_EXP_MAX && k <= LM_EXP_MAX) continue;
+		if (k >= -lim && k <= lim) continue;
 		if (!e) { Newxz(e, p, int); SAVEFREEPV(e); }
 		e[j] = k;
 	}
 	return e;
 }
 
+// Column j of the n x p row-major X over 2**e[j], in place; e NULL leaves X alone.
+static void lm_apply_exps(NV *restrict X, size_t n, size_t p, const int *restrict e) {
+	if (!e) return;
+	for (size_t i = 0; i < n; i++)
+		for (size_t j = 0; j < p; j++) if (e[j]) X[i * p + j] = nv_ldexp(X[i * p + j], -e[j]);
+}
+
 // lm_col_exps() for the n x p row-major X, which is divided by them in place.
-static int *lm_scale_design(pTHX_ NV *restrict X, size_t n, size_t p) {
+static int *lm_scale_design(pTHX_ NV *restrict X, size_t n, size_t p, int lim) {
 	NV *restrict xmax;
 	Newxz(xmax, p ? p : 1, NV); SAVEFREEPV(xmax);
 	for (size_t i = 0; i < n; i++)
@@ -4913,11 +4963,18 @@ static int *lm_scale_design(pTHX_ NV *restrict X, size_t n, size_t p) {
 			const NV a = nv_fabs(X[i * p + j]);
 			if (a > xmax[j]) xmax[j] = a;
 		}
-	int *e = lm_col_exps(aTHX_ xmax, p); // no restrict: the save stack holds it too
-	if (e)
-		for (size_t i = 0; i < n; i++)
-			for (size_t j = 0; j < p; j++) if (e[j]) X[i * p + j] = nv_ldexp(X[i * p + j], -e[j]);
+	int *e = lm_col_exps(aTHX_ xmax, p, lim); // no restrict: the save stack holds it too
+	lm_apply_exps(X, n, p, e);
 	return e;
+}
+
+// A coefficient, or its standard error, of scaled column j in the caller's units.
+static NV lm_unscale(NV v, const int *restrict e, size_t j) {
+	return e ? nv_ldexp(v, -e[j]) : v;
+}
+// A covariance of the coefficients of scaled columns j and l in the caller's units.
+static NV lm_unscale2(NV v, const int *restrict e, size_t j, size_t l) {
+	return e ? nv_ldexp(v, -e[j] - e[l]) : v;
 }
 
 /*Split a term on top-level ':' only, so that a ':' inside I(...) is left
@@ -4986,6 +5043,12 @@ a term list that has had `- x*z` taken out of it can no longer show.  Only a
 variable some term uses is named, so naming one adds no factor.*/
 #define LM_VAR_DECL '\x01'
 
+/*An entry of that list that names the response behind this byte, there when a
+term is the response and nothing else.  lm_design_build() gives that term no
+column, as R's model.matrix() does, but codes the factors of the other terms
+as if it were in the model: in `y ~ y*g` the g of y:g is coded by contrasts.*/
+#define LM_RESPONSE '\x02'
+
 /*Is entry i of that list the model's own intercept?  lm_formula_terms() puts it
 first or leaves it out.  A term that is a column named Intercept comes after
 the LM_VAR_DECL entry naming that column, so it is never first; up to 0.3508
@@ -5028,6 +5091,8 @@ static LmDesign *lm_design_build(pTHX_ const char *restrict fname, HV *data_hoa,
 	unsigned *restrict tvar = NULL; //flat variable indices per term
 	int *restrict vfac = NULL; //variable -> factor index or -1
 	unsigned nwords;
+	const char *resp = NULL; // the response, when a term is just that: see LM_RESPONSE
+	unsigned dropped; // that term's index, or tcount
 	UV *restrict tmask = NULL, *restrict margin = NULL;
 	bool *restrict full = NULL; //per flat component: full coding?
 	bool *restrict isfac = NULL, *restrict rowok = NULL; //variable is categorical; row survives na.omit (NULL: all)
@@ -5035,7 +5100,8 @@ static LmDesign *lm_design_build(pTHX_ const char *restrict fname, HV *data_hoa,
 	SV *err = NULL; //a mortal message, set before `goto bail`
 	Newxz(d, 1, LmDesign);
 	for (i = 0; i < num_uniq; i++) {//pass 1: intern variables, record each term's component list
-		if (uniq_terms[i][0] == LM_VAR_DECL || LM_IS_ICEPT(uniq_terms, i)) continue;
+		if (uniq_terms[i][0] == LM_RESPONSE) resp = uniq_terms[i] + 1;
+		if (uniq_terms[i][0] == LM_VAR_DECL || uniq_terms[i][0] == LM_RESPONSE || LM_IS_ICEPT(uniq_terms, i)) continue;
 		max_comp += lm_split_term(uniq_terms[i], NULL, NULL, 0);
 		tcount++;
 	}
@@ -5060,7 +5126,7 @@ static LmDesign *lm_design_build(pTHX_ const char *restrict fname, HV *data_hoa,
 				if (!found) d->var[d->nvar++] = savepv(uniq_terms[i] + 1);
 				continue;
 			}
-			if (LM_IS_ICEPT(uniq_terms, i)) continue;
+			if (uniq_terms[i][0] == LM_RESPONSE || LM_IS_ICEPT(uniq_terms, i)) continue;
 			nc = lm_split_term(uniq_terms[i], cs, cl, max_comp);
 			tstart[t] = flat;
 			tlen[t]   = nc;
@@ -5244,16 +5310,20 @@ static LmDesign *lm_design_build(pTHX_ const char *restrict fname, HV *data_hoa,
 	/*Term labels, for the callers that report by term (anova(), aov()). Pass 1
 	left each term's variables in R's order, so `y ~ a + b:a` labels its
 	interaction "a:b".*/
+	for (dropped = 0; dropped < tcount; dropped++)
+		if (resp && tlen[dropped] == 1 && strEQ(d->var[tvar[tstart[dropped]]], resp)) break;
 	Newxz(d->term, tcount ? tcount : 1, char*);
-	d->nterm = tcount;
 	for (t = 0; t < tcount; t++) {
 		size_t len = 0;
+		char *label;
+		if (t == dropped) continue;
 		for (c = 0; c < tlen[t]; c++) len += strlen(d->var[tvar[tstart[t] + c]]) + 1;
-		Newxz(d->term[t], len + 1, char);
+		Newxz(label, len + 1, char);
 		for (c = 0; c < tlen[t]; c++) {
-			if (c) strcat(d->term[t], ":");
-			strcat(d->term[t], d->var[tvar[tstart[t] + c]]);
+			if (c) strcat(label, ":");
+			strcat(label, d->var[tvar[tstart[t] + c]]);
 		}
+		d->term[d->nterm++] = label;
 	}
  // pass 4: R's TermCode()
 	nwords = (d->nvar + (unsigned)(8 * sizeof(UV)) - 1) / (unsigned)(8 * sizeof(UV));
@@ -5332,7 +5402,7 @@ static LmDesign *lm_design_build(pTHX_ const char *restrict fname, HV *data_hoa,
 			}
 		}
 	for (t = 0; t < tcount; t++) // see the header: a factor's columns have its levels in their names, so only a number collides
-		if (tlen[t] == 1 && vfac[tvar[tstart[t]]] < 0 && strEQ(d->var[tvar[tstart[t]]], "Intercept")) {
+		if (t != dropped && tlen[t] == 1 && vfac[tvar[tstart[t]]] < 0 && strEQ(d->var[tvar[tstart[t]]], "Intercept")) {
 			err = sv_2mortal(newSVpvf("%s: the column 'Intercept' has the name the model's intercept is reported under; "
 			                          "rename it, write it as I(Intercept), or leave it out with '- Intercept'", fname));
 			goto bail;
@@ -5353,6 +5423,7 @@ static LmDesign *lm_design_build(pTHX_ const char *restrict fname, HV *data_hoa,
 			unsigned *restrict lo = NULL, *restrict hi = NULL, *restrict at = NULL;
 			size_t combos = 1;
 			bool wide = FALSE;
+			if (t == dropped) continue;
 			if (nc > comp_cap) comp_cap = nc;
 			Newxz(lo, nc ? nc : 1, unsigned);
 			Newxz(hi, nc ? nc : 1, unsigned);
@@ -5416,7 +5487,7 @@ static LmDesign *lm_design_build(pTHX_ const char *restrict fname, HV *data_hoa,
 				d->col[d->ncol].name  = nm;
 				d->col[d->ncol].comp  = cm;
 				d->col[d->ncol].ncomp = nc;
-				d->col[d->ncol].term  = t;
+				d->col[d->ncol].term  = t - (t > dropped); // d->term has no entry for the dropped one
 				d->ncol++;
  //Odometer, leftmost component fastest, which is R's column order within a term
 				for (c = 0; c < nc; c++) {
@@ -13406,9 +13477,8 @@ static NV iv_wald(pTHX_ const IvWls *restrict f0, const IvWls *restrict f1, cons
 	{
 		// sandwich on the larger lm: estfun w r x, bread (X'WX)^-1
 		const size_t n = f1->n, p = f1->p;
-		NV *Xs, *wres, *W, *V, *Vs, stat = 0.0;
-		bool *al;
-		size_t i, j, l, q = 0, *idx, nok = 0;
+		NV *Xs, *wres, *W, *V, stat;
+		size_t i, j, q = 0, *idx, nok = 0;
 		Newx(Xs, (n ? n : 1) * (p ? p : 1), NV);
 		Newx(wres, n ? n : 1, NV); Newx(W, n ? n : 1, NV);
 		Newx(V, p ? p * p : 1, NV); Newx(idx, p ? p : 1, size_t);
@@ -13421,12 +13491,8 @@ static NV iv_wald(pTHX_ const IvWls *restrict f0, const IvWls *restrict f1, cons
 		glm_vcov_robust(aTHX_ n, p, Xs, W, wres, f1->XtXinv, f1->aliased, CLv, Gv, ncl,
 		                vtype, nok, f1->rank, V);
 		for (j = 0; j < p; j++) if (extra[j] && !f1->aliased[j]) idx[q++] = j;
-		Newx(Vs, q ? q * q : 1, NV); Newx(al, q ? q : 1, bool);
-		for (j = 0; j < q; j++) for (l = 0; l < q; l++) Vs[j * q + l] = V[idx[j] * p + idx[l]];
-		sweep_matrix_ols(Vs, q, al);
-		for (j = 0; j < q; j++) for (l = 0; l < q; l++)
-			if (!al[j] && !al[l]) stat += f1->beta[idx[j]] * Vs[j * q + l] * f1->beta[idx[l]];
-		Safefree(Xs); Safefree(wres); Safefree(W); Safefree(V); Safefree(Vs); Safefree(al); Safefree(idx);
+		stat = wald_quad(V, p, idx, q, f1->beta);
+		Safefree(Xs); Safefree(wres); Safefree(W); Safefree(V); Safefree(idx);
 		return stat / (NV)*df1;
 	}
 }
@@ -21279,9 +21345,13 @@ A hash of arrays has the column when it has the key, and the key's value must be
 an array: a number beside arrays would be read as no value in every row.
 
 kind goes ahead of the word "column" in the message, and where after the name.
-The row is named when another row has the column.*/
-static void predict_need_col(pTHX_ HV *data_hoa, HV **row_hashes, char **row_names, size_t n,
+The row is named when another row has the column.  seen holds the names already
+asked for, as a column in several terms needs one walk over the rows.*/
+static void predict_need_col(pTHX_ HV *data_hoa, HV **row_hashes, char **row_names, size_t n, HV *seen,
  const char *restrict name, const char *restrict kind, const char *restrict where) {
+	const I32 nl = (I32)strlen(name);
+	if (hv_exists(seen, name, nl)) return;
+	(void)hv_store(seen, name, nl, newSV(0), 0);
 	if (data_hoa) {
 		if (!formula_hv_exists(aTHX_ data_hoa, name))
 			croak("predict: newdata is missing %scolumn '%s'%s", kind, name, where);
@@ -21296,11 +21366,50 @@ static void predict_need_col(pTHX_ HV *data_hoa, HV **row_hashes, char **row_nam
 	bool some = lack > 0; // does any row have it?
 	for (size_t i = lack + 1; i < n && !some; i++) some = formula_hv_exists(aTHX_ row_hashes[i], name);
 	if (!some) croak("predict: newdata is missing %scolumn '%s'%s", kind, name, where);
-	SV *row = sv_2mortal(newSVpv(row_names[lack], 0)), *col = sv_2mortal(newSVpv(name, 0));
+	SV *row = sv_2mortal(newSVpv(row_names[lack], 0)), *col = sv_2mortal(newSVpvf("'%s'%s", name, where));
 	SvUTF8_on(row); // rowname_dup() gives UTF-8
-	if (is_utf8_string((const U8*)name, strlen(name))) SvUTF8_on(col); // or the row's flag would have its bytes encoded again
-	croak("predict: newdata is missing %scolumn '%" SVf "'%s in row '%" SVf "'; a missing value is given as undef",
-	      kind, SVfARG(col), where, SVfARG(row));
+	if (is_utf8_string((const U8*)SvPVX(col), SvCUR(col))) SvUTF8_on(col); // or the row's flag would have its bytes encoded again
+	croak("predict: newdata is missing %scolumn %" SVf " in row '%" SVf "'; a missing value is given as undef",
+	      kind, SVfARG(col), SVfARG(row));
+}
+
+/*predict_need_col() for every column evaluate_term() reads for term, which is
+split up as it splits one: a product at each ':' outside parentheses, a call
+into the names lm_expr_atom() looks up, anything else a column.  Up to 0.3508
+only a term that is a column was looked for, and a missing column of any other
+gave NaN.*/
+static void predict_need_term(pTHX_ HV *data_hoa, HV **row_hashes, char **row_names, size_t n, HV *seen,
+ const char *restrict term, const char *restrict where) {
+	if (!strchr(term, ':') && !strchr(term, '(')) {
+		predict_need_col(aTHX_ data_hoa, row_hashes, row_names, n, seen, term, "", where);
+		return;
+	}
+	char *p = SvPVX(sv_2mortal(newSVpv(term, 0))); // a copy to cut up
+	char *colon = lm_find_top(p, ':');
+	if (colon) {
+		*colon = '\0';
+		if (!*where) where = " (in interaction)";
+		predict_need_term(aTHX_ data_hoa, row_hashes, row_names, n, seen, p, where);
+		predict_need_term(aTHX_ data_hoa, row_hashes, row_names, n, seen, colon + 1, where);
+		return;
+	}
+	where = SvPVX(sv_2mortal(newSVpvf(" (in %s)", term)));
+	while (*p) {
+		size_t len = lm_expr_runlen(p);
+		if (len == 0) { p++; continue; } // an operator or a parenthesis
+		if (p[strcspn(p, "<>=!&|%\"'")]) return; // lm_expr() refuses the call, whatever the data have
+		if (isDIGIT(*p) || *p == '.') { // a number, or a name that begins like one
+			const size_t m = strspn(p, "0123456789.");
+			if (m == len - 1 && (p[m] == 'e' || p[m] == 'E') && (p[len] == '+' || p[len] == '-'))
+				len += 1 + lm_expr_runlen(p + len + 1); // 1e-3
+			if (grok_number(p, len, NULL)) { p += len; continue; }
+		}
+		const char after = p[len];
+		p[len] = '\0';
+		if (after != '(') predict_need_col(aTHX_ data_hoa, row_hashes, row_names, n, seen, p, "", where);
+		if (!after) return;
+		p += len + 1;
+	}
 }
 
 /*Can c be part of a name in a formula: a letter, digit, '_' or '.', or a byte
@@ -22002,8 +22111,14 @@ static void lm_terms_work_free(pTHX_ void *p) {
 }
 
 /*Stage two of formula handling, as described above FmWork.  *lhs_io is the response's
-text, and is replaced when evaluate_term() needs it written another way.*/
-static void lm_formula_terms(pTHX_ char *rhs, char **lhs_io,
+text, and is replaced when evaluate_term() needs it written another way.
+
+drop_resp: a term that is the response gets no column, and there is a warning,
+as in R's model.matrix(); up to 0.3508 the response was fitted to itself.  An
+interaction the response is in stays, as there.  FALSE for a design R builds
+without a response: random effects, instruments, hurdle()'s zero part, and
+coxph(), whose left side here is the time in Surv().*/
+static void lm_formula_terms(pTHX_ char *rhs, char **lhs_io, bool drop_resp,
    HV *data_hoa, HV **row_hashes, size_t n, bool has_intercept, const char *fname, char ***terms_out, unsigned *num_terms_out, char ***uniq_out, unsigned *num_uniq_out, char ***off_out, size_t *noff_out) {
 	char **uniq_terms = NULL;
 	char *lhs = *lhs_io;
@@ -22015,6 +22130,8 @@ static void lm_formula_terms(pTHX_ char *rhs, char **lhs_io,
 	size_t noff = 0; // how many variables are
 	char **offs = NULL; // their expressions, for the caller
 	unsigned nu = 0, ndecl = 0; // entries of uniq_terms made; variable names among them
+	bool resp_term = FALSE; // some term is the response and nothing else
+	size_t resp_var; // the response among the terms' variables, or fw->nvar
 
 	ENTER;
 	Newxz(w, 1, LmTermsWork);
@@ -22121,20 +22238,37 @@ static void lm_formula_terms(pTHX_ char *rhs, char **lhs_io,
 			croak("%s: object '%s' not found", fname, miss);
 		}
 	}
+	/*lhs_wrap: the I() is this function's own, and `y/2 ~ I(y/2)` names two
+	variables in R.*/
+	for (resp_var = 0; resp_var < fw->nvar; resp_var++)
+		if (drop_resp && !lhs_wrap && used[resp_var] && strEQ(fw->var[resp_var], lhs)) break;
+	for (size_t i = 0; i < all.n; i++)
+		if (all.t[i].n == 1 && all.t[i].v[0] == resp_var) resp_term = TRUE;
+	if (resp_term) wt_warn(aTHX_ "%s: the response '%s' appeared on the right-hand side and was dropped", fname, lhs);
 	if (noff) {
 		size_t k = 0;
 		Newx(offs, noff, char *);
 		for (size_t v = 0; v < fw->nvar; v++)
 			if (isoff[v]) offs[k++] = lm_offset_expr(aTHX_ fw->var[v], fname);
 	}
-	Newx(uniq_terms, w->num_terms + ndecl + 1, char *);
+	Newx(uniq_terms, w->num_terms + ndecl + 2, char *);
 	if (has_intercept) uniq_terms[nu++] = savepv("Intercept");
-	for (size_t v = 0; v < fw->nvar; v++) {
-		if (!used[v]) continue;
+	for (size_t k = 0; k <= fw->nvar; k++) {
+		/*The response is the formula's first variable, so `y ~ x*y` has the
+		interaction y:x in R; k = 0 is its turn.*/
+		const size_t v = k ? k - 1 : resp_var;
+		if (v == fw->nvar || !used[v] || (k && v == resp_var)) continue;
 		const size_t vl = strlen(fw->var[v]);
 		Newx(uniq_terms[nu], vl + 2, char);
 		uniq_terms[nu][0] = LM_VAR_DECL;
 		memcpy(uniq_terms[nu] + 1, fw->var[v], vl + 1);
+		nu++;
+	}
+	if (resp_term) {
+		const size_t ll = strlen(lhs);
+		Newx(uniq_terms[nu], ll + 2, char);
+		uniq_terms[nu][0] = LM_RESPONSE;
+		memcpy(uniq_terms[nu] + 1, lhs, ll + 1);
 		nu++;
 	}
 	for (unsigned i = has_intercept ? 1 : 0; i < w->num_terms; i++) uniq_terms[nu++] = savepv(w->terms[i]);
@@ -22196,14 +22330,14 @@ typedef struct {
 /*Build one formula's design.  drop_intercept builds it with an intercept --
 so that factors get the reference coding they would have beside one -- and
 then leaves the Intercept column out, which is what coxph() and absorbed
-factors need.*/
-static void mf_part(pTHX_ const char *restrict fname, const char *restrict formula, const MfRows *restrict r, bool drop_intercept, HV *xlevels_hv, MfPart *restrict m) {
+factors need.  drop_resp is lm_formula_terms()'s.*/
+static void mf_part(pTHX_ const char *restrict fname, const char *restrict formula, const MfRows *restrict r, bool drop_resp, bool drop_intercept, HV *xlevels_hv, MfPart *restrict m) {
 	char *f_cpy, *lhs, *rhs, **terms = NULL, **uniq = NULL;
 	bool hi = 1;
 	unsigned nt = 0, nu = 0, i;
 	f_cpy = lm_formula_split(aTHX_ formula, fname, &lhs, &rhs, &hi);
 	SAVEFREEPV(f_cpy);
-	lm_formula_terms(aTHX_ rhs, &lhs, r->data_hoa, r->row_hashes, r->n, hi, fname,
+	lm_formula_terms(aTHX_ rhs, &lhs, drop_resp, r->data_hoa, r->row_hashes, r->n, hi, fname,
 	                 &terms, &nt, &uniq, &nu, &m->off, &m->noff);
 	if (m->off) {
 		SAVEFREEPV(m->off);
@@ -22694,13 +22828,14 @@ static bool zt_fit(const ZtModel *restrict m, NV *restrict par, NV *restrict cov
 
 /*A coefficient table -- Estimate, Std. Error, z value, Pr(>|z|) and the Wald
 interval -- plus the coefficient and vcov hashes, for coefficients whose
-covariance is cov (np x np; the first k entries are reported).*/
+covariance is cov (np x np; the first k entries are reported).  e is what
+lm_scale_design() returned for the design: par and cov are in its units.*/
 static void zt_tables(pTHX_ const MfPart *restrict mp, size_t k, size_t np, const NV *restrict par,
-  const NV *restrict cov, const bool *restrict aliased, NV zcrit, HV *coef_hv, HV *summ_hv, HV *vcov_hv) {
+  const NV *restrict cov, const bool *restrict aliased, const int *restrict e, NV zcrit, HV *coef_hv, HV *summ_hv, HV *vcov_hv) {
 	for (size_t j = 0; j < k; j++) {
 		const char *nm = mf_colname(mp, j);
 		HV *row = newHV();
-		LM_NSTORE(mp->design, coef_hv, nm, newSVnv(aliased[j] ? NV_NAN : par[j]));
+		LM_NSTORE(mp->design, coef_hv, nm, newSVnv(aliased[j] ? NV_NAN : lm_unscale(par[j], e, j)));
 		if (aliased[j]) {
 			hv_store(row, "Estimate", 8, newSVpv("NaN", 0), 0);
 			hv_store(row, "Std. Error", 10, newSVpv("NaN", 0), 0);
@@ -22709,16 +22844,16 @@ static void zt_tables(pTHX_ const MfPart *restrict mp, size_t k, size_t np, cons
 		} else {
 			NV se = nv_sqrt(cov[j * np + j]), z = par[j] / se;
 			HV *vr = newHV();
-			hv_store(row, "Estimate", 8, newSVnv(par[j]), 0);
-			hv_store(row, "Std. Error", 10, newSVnv(se), 0);
+			hv_store(row, "Estimate", 8, newSVnv(lm_unscale(par[j], e, j)), 0);
+			hv_store(row, "Std. Error", 10, newSVnv(lm_unscale(se, e, j)), 0);
 			hv_store(row, "z value", 7, newSVnv(z), 0);
 			hv_store(row, "Pr(>|z|)", 8, newSVnv(2.0 * approx_pnorm(-nv_fabs(z))), 0);
-			hv_store(row, "CI_lower", 8, newSVnv(par[j] - zcrit * se), 0);
-			hv_store(row, "CI_upper", 8, newSVnv(par[j] + zcrit * se), 0);
+			hv_store(row, "CI_lower", 8, newSVnv(lm_unscale(par[j] - zcrit * se, e, j)), 0);
+			hv_store(row, "CI_upper", 8, newSVnv(lm_unscale(par[j] + zcrit * se, e, j)), 0);
 			for (size_t l = 0; l < k; l++) {
 				const char *n2 = mf_colname(mp, l);
 				if (aliased[l]) continue;
-				LM_NSTORE(mp->design, vr, n2, newSVnv(cov[j * np + l]));
+				LM_NSTORE(mp->design, vr, n2, newSVnv(lm_unscale2(cov[j * np + l], e, j, l)));
 			}
 			LM_NSTORE(mp->design, vcov_hv, nm, newRV_noinc((SV *)vr));
 		}
@@ -23063,17 +23198,21 @@ static NV lmm_crit(LmmModel *restrict m, const NV *restrict theta) {
 	return crit;
 }
 
-/*The unprofiled deviance at (theta, sigma), lmerTest's devfun_vp(): the
-function whose Hessian the Satterthwaite degrees of freedom are built on.*/
-static NV lmm_dev_vp(LmmModel *restrict m, const NV *restrict theta, NV sigma) {
+/*The unprofiled deviance at (theta, s sigma), lmerTest's devfun_vp(): the
+function whose Hessian the Satterthwaite degrees of freedom are built on.  Its
+constants, log(2 pi sigma^2) per degree of freedom and the weights' sum of logs,
+are left out: they do not reach the Hessian, but with a response of 2**300 their
+size, 7.5e4 on 180 rows, left rounding that moved the degrees of freedom by
+1.5e-4.*/
+static NV lmm_dev_vp(LmmModel *restrict m, const NV *restrict theta, NV s, NV sigma) {
 	const size_t p = m->p;
-	NV *XtVX, *Xa, *beta, r2, ld, dev, s2 = sigma * sigma, nn = (NV)m->n;
+	NV *XtVX, *Xa, *beta, r2, ld, dev, s2 = s * s, nn = (NV)m->n;
 	bool *al;
 	Newx(XtVX, p ? p * p : 1, NV); Newx(Xa, p ? p : 1, NV);
 	Newx(beta, p ? p : 1, NV); Newx(al, p ? p : 1, bool);
 	if (!lmm_eval(m, theta, XtVX, Xa, beta, al, &r2, &ld, NULL)) dev = NV_INF;
 	else {
-		dev = ld + r2 / s2 + nn * nv_log(2.0 * NV_PI * s2) - m->ldW;
+		dev = ld + r2 / sigma / sigma / s2 + nn * nv_log(s2);
 		if (m->reml) {
 			NV *C, ldx = 0.0;
 			size_t q = 0, *idx;
@@ -23082,7 +23221,7 @@ static NV lmm_dev_vp(LmmModel *restrict m, const NV *restrict theta, NV sigma) {
 			for (size_t a = 0; a < q; a++) for (size_t b = 0; b < q; b++) C[a * q + b] = XtVX[idx[a] * p + idx[b]];
 			if (!lmm_chol(C, q)) ldx = NV_INF;
 			else for (size_t a = 0; a < q; a++) ldx += 2.0 * nv_log(C[a * q + a]);
-			dev += ldx - (NV)q * nv_log(2.0 * NV_PI * s2);
+			dev += ldx - (NV)q * nv_log(s2);
 			Safefree(C); Safefree(idx);
 		}
 	}
@@ -23267,12 +23406,19 @@ static bool lmm_newton(LmmModel *restrict m, NV *restrict x, size_t d) {
 	return lmm_newton_fn(m, lmm_crit_fn, NULL, x, d, NULL);
 }
 
-//lmm_dev_vp() over varpar = (theta, sigma), for lmm_fd().
+/*lmm_dev_vp() over varpar = (theta, s), for lmm_fd().
+
+lmerTest differentiates in sigma itself; s is sigma over its estimate, so 1 at
+the fit.  The degrees of freedom do not depend on which, but lmm_fd()'s step is
+an absolute 1e-3 for a coordinate below 1e-3, and in sigma that made them wrong
+for a response in small units: 1.31 for 17 with sleepstudy's times 1e-6.*/
+typedef struct { size_t ntheta; NV sigma; } LmmVpCtx;
 static NV lmm_vp_fn(LmmModel *m, const NV *vp, void *ctx) {
-	return lmm_dev_vp(m, vp, vp[*(size_t *)ctx]);
+	const LmmVpCtx *c = (const LmmVpCtx *)ctx;
+	return lmm_dev_vp(m, vp, vp[c->ntheta], c->sigma);
 }
-/*One entry of vcov(beta) = sigma^2 (X'V^-1X)^-1 as a function of varpar,
-lmerTest's vcov_varpar(); ctx is {ntheta, j, l}.*/
+/*One entry of vcov(beta) / sigma-hat^2 = s^2 (X'V^-1X)^-1 as a function of
+varpar, lmerTest's vcov_varpar(); ctx is {ntheta, j, l}.*/
 typedef struct { size_t ntheta, j, l; } LmmVcCtx;
 static NV lmm_vcov_fn(LmmModel *m, const NV *vp, void *ctx) {
 	const LmmVcCtx *c = (const LmmVcCtx *)ctx;
@@ -23294,7 +23440,11 @@ static NV lmm_vcov_fn(LmmModel *m, const NV *vp, void *ctx) {
 split into its fixed part and its random-effects terms, the rows read, and
 lme4's identifiability checks made.  Every allocation is on the save stack.*/
 #define LMM_MAX_RE 64 //random-effects terms in one formula; the arrays below are sized by it
-#define LMM_SINGULAR_TOL 1e-4 //lme4 2.0-6 getSingTol() (R/utilities.R): a theta below it in size is a "singular fit"
+/*lme4 2.0-6 getSingTol() (R/utilities.R): a theta below it in size is a
+"singular fit".  It is tested here in the units of the fit, so a column
+LM_EXP_RANEF scaled counts by its effect at its largest value; lme4 tests
+theta in the caller's units, where any slope on a column of 1e6 is below it.*/
+#define LMM_SINGULAR_TOL 1e-4
 typedef struct {
 	MfRows   R;
 	MfPart   PF; //the fixed part
@@ -23310,6 +23460,8 @@ typedef struct {
 	NV     **ZR; //per term: n x PR[k].p random design
 	size_t **LV, *NL; //per term: each row's level 0 .. NL[k] - 1, and the level count
 	char   **names; //each kept row's name
+	const int *ex; //lm_scale_design()'s exponents for X: X and beta are in these units; NULL without any
+	const int *ez[LMM_MAX_RE]; //the same for each ZR[k], and so for theta's rows and the random effects
 } LmmFrame;
 
 /*Read formula and data into f.  allow_n is lme4's allow.n, TRUE for a model
@@ -23417,12 +23569,12 @@ static void lmm_frame(pTHX_ const char *restrict fname, const char *restrict for
 	R.req[R.nreq++] = &off_spec; R.req[R.nreq++] = &w_spec; //see zerotrunc()
 	{
 		HV *xlev = (HV *)sv_2mortal((SV *)newHV());
-		mf_part(aTHX_ fname, fixed_f, &R, FALSE, xlev, &PF);
+		mf_part(aTHX_ fname, fixed_f, &R, TRUE, FALSE, xlev, &PF);
 		for (size_t k = 0; k < nre; k++) {
 			char *rf;
 			Newx(rf, strlen(PF.lhs) + strlen(re_expr[k]) + 4, char); SAVEFREEPV(rf);
 			sprintf(rf, "%s~%s", PF.lhs, re_expr[k][0] ? re_expr[k] : "1");
-			mf_part(aTHX_ fname, rf, &R, FALSE, xlev, &PR[k]);
+			mf_part(aTHX_ fname, rf, &R, FALSE, FALSE, xlev, &PR[k]);
 			if (PR[k].p == 0) croak("%s: random-effects term %u has no columns", fname, (unsigned)(k + 1));
 		}
 	}
@@ -23544,6 +23696,22 @@ static void lmm_frame(pTHX_ const char *restrict fname, const char *restrict for
 	f->nre = nre; f->n = n; f->p = p; f->nlev_tot = nlev_tot;
 	f->X = X; f->Y = Y; f->OFF = OFF; f->WT = WT; f->ldW = ldW;
 	f->ZR = ZR; f->LV = LV; f->NL = NL; f->names = names;
+	f->ex = lm_scale_design(aTHX_ X, n, p, LM_EXP_SWEEP);
+	for (size_t k = 0; k < nre; k++) f->ez[k] = lm_scale_design(aTHX_ ZR[k], n, PR[k].p, LM_EXP_RANEF);
+}
+
+/*theta in the caller's units, in place.  With column r of term k's random
+design divided by 2**e[r], b_r is multiplied by it, and so is row r of T_k.*/
+static void lmm_theta_unscale(const LmmFrame *restrict f, const LmmModel *restrict m, NV *restrict theta) {
+	for (size_t k = 0; k < f->nre; k++) {
+		const LmmTerm *t = &m->term[k];
+		size_t idx = t->off;
+		for (size_t col = 0; col < t->q; col++)
+			for (size_t row = col; row < (t->diag ? col + 1 : t->q); row++) {
+				theta[idx] = lm_unscale(theta[idx], f->ez[k], row);
+				idx++;
+			}
+	}
 }
 
 /*The block structure of M for a frame: terms in lme4's order, theta's layout,
@@ -25907,7 +26075,7 @@ static void anova_model_build(pTHX_ const char *restrict fname, const char *rest
 	size_t p;
 	f_cpy = lm_formula_split(aTHX_ f, fname, &lhs, &rhs, &hi);
 	SAVEFREEPV(f_cpy);
-	lm_formula_terms(aTHX_ rhs, &lhs, hoa, rows, n, hi, fname, &terms, &nt, &uniq, &nu, &m->off, &m->noff);
+	lm_formula_terms(aTHX_ rhs, &lhs, TRUE, hoa, rows, n, hi, fname, &terms, &nt, &uniq, &nu, &m->off, &m->noff);
 	if (m->off) {
 		SAVEFREEPV(m->off);
 		for (size_t k = 0; k < m->noff; k++) SAVEFREEPV(m->off[k]);
@@ -25958,7 +26126,7 @@ static bool anova_rescale(pTHX_ AnModel *restrict mods, size_t nmod) {
 	bool again = FALSE;
 	for (size_t k = 0; k < nmod; k++) {
 		if (mods[k].exps) return FALSE; // this was the second pass
-		mods[k].exps = lm_col_exps(aTHX_ mods[k].xmax, mods[k].p);
+		mods[k].exps = lm_col_exps(aTHX_ mods[k].xmax, mods[k].p, LM_EXP_MAX);
 		if (mods[k].exps) again = TRUE;
 	}
 	for (size_t k = 0; again && k < nmod; k++) {
@@ -40963,6 +41131,7 @@ SV *predict(...)
 					icopy[q] = savepv(icopy[q]); SAVEFREEPV(icopy[q]);
 				}
 			}
+			HV *needed = (HV*)sv_2mortal((SV*)newHV()); // the columns looked for: see predict_need_col()
 			{// parse factor-bearing interactions into flat components
 				size_t total_comp = 0, k, pos = 0;
 				for (k = 0; k < nint; k++) {
@@ -40999,8 +41168,7 @@ SV *predict(...)
 							cf_lvl[pos]   = NULL;
 							cf_term[pos]  = comp;
  //validate a simple continuous component up front (parity with main terms)
-							if (strNE(comp, "Intercept") && !strchr(comp, '(')) //a call such as I(x) or log(x) is evaluated, not looked up
-								predict_need_col(aTHX_ data_hoa, row_hashes, row_names, n, comp, "", " (in interaction)");
+							predict_need_term(aTHX_ data_hoa, row_hashes, row_names, n, needed, comp, " (in interaction)");
 						}
 						pos++;
 						comp = colon ? colon + 1 : NULL;
@@ -41010,12 +41178,15 @@ SV *predict(...)
 			}
  // validate required columns are present (clean die, not NaN)
 			for (kk = 0; kk < nbase; kk++)
-				predict_need_col(aTHX_ data_hoa, row_hashes, row_names, n, fbase[kk], "factor ", "");
+				predict_need_col(aTHX_ data_hoa, row_hashes, row_names, n, needed, fbase[kk], "factor ", "");
 			for (j = 0; j < ncoef; j++) {
 				const char *t = cterm[j];
 				if (strEQ(t, "Intercept")) continue;
-				if (strchr(t, ':') || strchr(t, '(')) continue; //interaction/transform/function
-				predict_need_col(aTHX_ data_hoa, row_hashes, row_names, n, t, "", "");
+				predict_need_term(aTHX_ data_hoa, row_hashes, row_names, n, needed, t, "");
+			}
+			for (SSize_t q = 0; off_av && q <= av_len(off_av); q++) {
+				SV **e = av_fetch(off_av, q, 0);
+				if (e && *e) predict_need_term(aTHX_ data_hoa, row_hashes, row_names, n, needed, SvPV_nolen(*e), " (in the offset)");
 			}
  //per-row raw level scratch
 			if (nbase) { Newx(raw_lv, nbase, char*); SAVEFREEPV(raw_lv); }
@@ -41314,7 +41485,7 @@ SV *glm(...)
 			}
 		}
 	}
-	lm_formula_terms(aTHX_ rhs, &lhs, data_hoa, row_hashes, n, has_intercept, "glm",
+	lm_formula_terms(aTHX_ rhs, &lhs, TRUE, data_hoa, row_hashes, n, has_intercept, "glm",
 	                 &terms, &num_terms, &uniq_terms, &num_uniq, &off_terms, &noff);
 	if (off_terms) {
 		SAVEFREEPV(off_terms);
@@ -41527,7 +41698,7 @@ SV *glm(...)
 	if (PW) { n_ok = 0; for (i = 0; i < valid_n; i++) if (PW[i] > 0.0) n_ok++; }
 	intercept_model = has_intercept || nfe > 0;
 
-	const int *col_exp = lm_scale_design(aTHX_ X, valid_n, p); // X, beta and V are in these units until they are reported
+	const int *col_exp = lm_scale_design(aTHX_ X, valid_n, p, LM_EXP_MAX); // X, beta and V are in these units until they are reported
 	Zero(&g, 1, GlmIrls);
 	g.n = valid_n; g.p = p; g.X = X; g.y = Y; g.off = OFF; g.pw = PW;
 	g.nfe = nfe; g.fe = FE; g.ng = NG;
@@ -41968,7 +42139,7 @@ SV *zerotrunc(...)
 	glm_var_spec(aTHX_ "zerotrunc", "weights", weights_sv, R.ordered, R.n, &w_spec);
 	xlev = (HV *)sv_2mortal((SV *)newHV());
 	R.req[R.nreq++] = &off_spec; R.req[R.nreq++] = &w_spec; //rows the fit drops, so levels only they hold are no levels
-	mf_part(aTHX_ "zerotrunc", formula, &R, FALSE, xlev, &P);
+	mf_part(aTHX_ "zerotrunc", formula, &R, TRUE, FALSE, xlev, &P);
 	Newx(X, lm_cells(aTHX_ "zerotrunc", R.n, P.p), NV); SAVEFREEPV(X);
 	Newx(Y, R.n ? R.n : 1, NV);   SAVEFREEPV(Y);
 	Newx(OFF, R.n ? R.n : 1, NV); SAVEFREEPV(OFF);
@@ -42000,6 +42171,7 @@ SV *zerotrunc(...)
 	if (n == 0) croak("zerotrunc: empty model");
 	np = P.p + (zm.dist == ZT_NEGBIN ? 1 : 0);
 	if (n_ok < np) croak("zerotrunc: more parameters than observations");
+	const int *col_exp = lm_scale_design(aTHX_ X, n, P.p, LM_EXP_SWEEP); // X, par and cov are in these units until zt_tables()
 	zm.n = n; zm.k = P.p; zm.X = X; zm.y = Y; zm.off = OFF; zm.w = W;
 	Newxz(par, np ? np : 1, NV);         SAVEFREEPV(par);
 	Newx(cov, np ? np * np : 1, NV);     SAVEFREEPV(cov);
@@ -42032,7 +42204,7 @@ SV *zerotrunc(...)
 	hv_store(res, "vcov", 4, newRV_noinc((SV *)vcov_hv), 0);
 	hv_store(res, "fitted_values", 13, newRV_noinc((SV *)fit_hv), 0);
 	hv_store(res, "residuals", 9, newRV_noinc((SV *)resid_hv), 0);
-	zt_tables(aTHX_ &P, P.p, np, par, cov, aliased, std_qnorm(1.0 - (1.0 - conf_level) / 2.0),
+	zt_tables(aTHX_ &P, P.p, np, par, cov, aliased, col_exp, std_qnorm(1.0 - (1.0 - conf_level) / 2.0),
 	          coef_hv, summ_hv, vcov_hv);
 	{
 		AV *t = newAV();
@@ -42141,8 +42313,8 @@ SV *hurdle(...)
 	glm_var_spec(aTHX_ "hurdle", "weights", weights_sv, R.ordered, R.n, &w_spec);
 	xlev = (HV *)sv_2mortal((SV *)newHV());
 	R.req[R.nreq++] = &off_spec; R.req[R.nreq++] = &w_spec; //see zerotrunc()
-	mf_part(aTHX_ "hurdle", fc, &R, FALSE, xlev, &Pc);
-	mf_part(aTHX_ "hurdle", fz, &R, FALSE, xlev, &Pz);
+	mf_part(aTHX_ "hurdle", fc, &R, TRUE, FALSE, xlev, &Pc);
+	mf_part(aTHX_ "hurdle", fz, &R, FALSE, FALSE, xlev, &Pz);
 	Newx(Xc, lm_cells(aTHX_ "hurdle", R.n, Pc.p), NV); SAVEFREEPV(Xc);
 	Newx(Xz, lm_cells(aTHX_ "hurdle", R.n, Pz.p), NV); SAVEFREEPV(Xz);
 	Newx(Y, R.n ? R.n : 1, NV);    SAVEFREEPV(Y);
@@ -42192,6 +42364,7 @@ SV *hurdle(...)
 		unsigned iterz = 0;
 		size_t pz = Pz.p, npz = pz + (zdist == ZT_NEGBIN ? 1 : 0);
 		HV *coef_z = newHV(), *summ_z = newHV(), *vcov_z = newHV();
+		const int *ez = lm_scale_design(aTHX_ Xz, n, pz, LM_EXP_SWEEP); // Xz, zpar and zcov are in these units until zt_tables()
 		Zero(&g, 1, GlmIrls);
 		g.n = n; g.p = pz; g.X = Xz; g.off = OFFz; g.pw = W;
 		if (zdist == ZT_LOGIT || zdist == ZT_GEOMETRIC) { g.y = zY; g.fam = GLM_BINOMIAL; }
@@ -42215,7 +42388,7 @@ SV *hurdle(...)
 		zz.dist = zdist; zz.theta = 1.0;
 		convz = zt_fit(&zz, zpar, zcov, zal, &iterz);
 		llz = zt_eval(&zz, zpar, NULL, NULL, pnz);
-		zt_tables(aTHX_ &Pz, pz, npz, zpar, zcov, zal, zcrit, coef_z, summ_z, vcov_z);
+		zt_tables(aTHX_ &Pz, pz, npz, zpar, zcov, zal, ez, zcrit, coef_z, summ_z, vcov_z);
 		if (zdist == ZT_NEGBIN) {
 			hv_store(res, "theta_zero", 10, newSVnv(nv_exp(zpar[pz])), 0);
 			hv_store(res, "SE_logtheta_zero", 16, newSVnv(nv_sqrt(zcov[pz * npz + pz])), 0);
@@ -42238,6 +42411,11 @@ SV *hurdle(...)
 				if (pc) memcpy(Xp + m * pc, Xc + i * pc, pc * sizeof(NV));
 				Yp[m] = Y[i]; Op[m] = OFFc[i]; Wp[m] = W[i]; m++;
 			}
+			/*Sized on the positive counts, the only rows the count part is
+			fitted to: a value among the zeros must not shrink theirs.  Xc
+			follows, for the fitted means.*/
+			const int *ec = lm_scale_design(aTHX_ Xp, npos, pc, LM_EXP_SWEEP); // Xp, Xc, par and cov are in these units until zt_tables()
+			lm_apply_exps(Xc, n, pc, ec);
 			zm.n = npos; zm.k = pc; zm.X = Xp; zm.y = Yp; zm.off = Op; zm.w = Wp;
 			Newxz(par, np ? np : 1, NV); SAVEFREEPV(par);
 			Newx(cov, np ? np * np : 1, NV); SAVEFREEPV(cov);
@@ -42260,7 +42438,7 @@ SV *hurdle(...)
 			}
 			convc = zt_fit(&zm, par, cov, cal, &iter);
 			llc = zt_eval(&zm, par, NULL, NULL, fitp);
-			zt_tables(aTHX_ &Pc, pc, np, par, cov, cal, zcrit, coef_c, summ_c, vcov_c);
+			zt_tables(aTHX_ &Pc, pc, np, par, cov, cal, ec, zcrit, coef_c, summ_c, vcov_c);
 			hv_store(coef, "count", 5, newRV_noinc((SV *)coef_c), 0);
 			hv_store(coef, "zero", 4, newRV_noinc((SV *)coef_z), 0);
 			hv_store(summ, "count", 5, newRV_noinc((SV *)summ_c), 0);
@@ -42391,7 +42569,7 @@ SV *svyglm(...)
 	{
 		HV *xlev = (HV *)sv_2mortal((SV *)newHV());
 		R.req[R.nreq++] = &ws; R.req[R.nreq++] = &os;
-		mf_part(aTHX_ "svyglm", formula, &R, FALSE, xlev, &P);
+		mf_part(aTHX_ "svyglm", formula, &R, TRUE, FALSE, xlev, &P);
 	}
 	p = P.p;
 	Newx(X, lm_cells(aTHX_ "svyglm", R.n, p), NV); SAVEFREEPV(X);
@@ -42498,6 +42676,7 @@ SV *svyglm(...)
 		bool *hfpc;
 		size_t degf_psu = 0, degf_str = 0;
 		IV df_r;
+		const int *col_exp = lm_scale_design(aTHX_ X, n, p, LM_EXP_MAX); // X, g.beta, tot and V are in these units until they are reported
 		Zero(&g, 1, GlmIrls);
 		g.n = n; g.p = p; g.X = X; g.y = Y; g.off = OFF; g.pw = PW; g.fam = fam;
 		Newx(g.mu, n, NV); SAVEFREEPV(g.mu);
@@ -42597,7 +42776,7 @@ SV *svyglm(...)
 				const char *nm = mf_colname(&P, j);
 				HV *row = newHV();
 				av_push(terms, LM_NSV(P.design, nm));
-				LM_NSTORE(P.design, coef, nm, newSVnv(g.beta[j]));
+				LM_NSTORE(P.design, coef, nm, newSVnv(lm_unscale(g.beta[j], col_exp, j)));
 				if (g.aliased[j]) {
 					hv_store(row, "Estimate", 8, newSVpv("NaN", 0), 0);
 					hv_store(row, "Std. Error", 10, newSVpv("NaN", 0), 0);
@@ -42607,17 +42786,17 @@ SV *svyglm(...)
 					NV se = nv_sqrt(V[j * p + j]), t = g.beta[j] / se;
 					HV *vr = newHV();
 					AV *ci = newAV();
-					hv_store(row, "Estimate", 8, newSVnv(g.beta[j]), 0);
-					hv_store(row, "Std. Error", 10, newSVnv(se), 0);
+					hv_store(row, "Estimate", 8, newSVnv(lm_unscale(g.beta[j], col_exp, j)), 0);
+					hv_store(row, "Std. Error", 10, newSVnv(lm_unscale(se, col_exp, j)), 0);
 					hv_store(row, "t value", 7, newSVnv(t), 0);
 					hv_store(row, "Pr(>|t|)", 8, newSVnv(df_r > 0 ? get_t_pvalue(t, (NV)df_r, "two.sided") : NV_NAN), 0);
 					// confint.svyglm: Wald, on the t quantile for degf
-					av_push(ci, newSVnv(g.beta[j] - tq * se));
-					av_push(ci, newSVnv(g.beta[j] + tq * se));
+					av_push(ci, newSVnv(lm_unscale(g.beta[j] - tq * se, col_exp, j)));
+					av_push(ci, newSVnv(lm_unscale(g.beta[j] + tq * se, col_exp, j)));
 					LM_NSTORE(P.design, conf, nm, newRV_noinc((SV *)ci));
 					for (size_t l = 0; l < p; l++) {
 						const char *n2 = mf_colname(&P, l);
-						if (!g.aliased[l]) LM_NSTORE(P.design, vr, n2, newSVnv(V[j * p + l]));
+						if (!g.aliased[l]) LM_NSTORE(P.design, vr, n2, newSVnv(lm_unscale2(V[j * p + l], col_exp, j, l)));
 					}
 					LM_NSTORE(P.design, vcov, nm, newRV_noinc((SV *)vr));
 				}
@@ -42781,8 +42960,8 @@ SV *ivreg(...)
 	{
 		HV *xlev = (HV *)sv_2mortal((SV *)newHV());
 		R.req[R.nreq++] = &ws;
-		mf_part(aTHX_ "ivreg", fx, &R, FALSE, xlev, &PX);
-		mf_part(aTHX_ "ivreg", fz, &R, FALSE, xlev, &PZ);
+		mf_part(aTHX_ "ivreg", fx, &R, TRUE, FALSE, xlev, &PX);
+		mf_part(aTHX_ "ivreg", fz, &R, FALSE, FALSE, xlev, &PZ);
 		lm_coef_names_unique(aTHX_ "ivreg", PX.design, 0, PZ.design);
 	}
 	if (PX.noff || PZ.noff) croak("ivreg: offset() is not supported");
@@ -42818,6 +42997,10 @@ SV *ivreg(...)
 			if (Gv[0] < 2) croak("ivreg: cluster needs at least two distinct clusters");
 		}
 	}
+	/*An exogenous column is in both designs, with the same exponent in each, so
+	the diagnostics below compare like with like.*/
+	const int *col_exp = lm_scale_design(aTHX_ X, n, px, LM_EXP_SWEEP); // X, Xhat, second.beta and V are in these units until they are reported
+	(void)lm_scale_design(aTHX_ Z, n, pz, LM_EXP_SWEEP); // no coefficient of Z is reported
 	if (n <= px) croak("ivreg: not enough complete observations");
 	if (pz < px) warn("ivreg: more regressors than instruments");
 	Newx(cx, px ? px : 1, size_t); SAVEFREEPV(cx);
@@ -42907,7 +43090,7 @@ SV *ivreg(...)
 				HV *row = newHV();
 				av_push(terms, LM_NSV(PX.design, nm));
 				if (is_endo[j]) av_push(endo_av, LM_NSV(PX.design, nm));
-				LM_NSTORE(PX.design, coef, nm, newSVnv(second.beta[j]));
+				LM_NSTORE(PX.design, coef, nm, newSVnv(lm_unscale(second.beta[j], col_exp, j)));
 				if (second.aliased[j]) {
 					hv_store(row, "Estimate", 8, newSVpv("NaN", 0), 0);
 					hv_store(row, "Std. Error", 10, newSVpv("NaN", 0), 0);
@@ -42917,16 +43100,16 @@ SV *ivreg(...)
 					NV se = nv_sqrt(V[j * px + j]), t = second.beta[j] / se;
 					HV *vr = newHV();
 					AV *ci = newAV();
-					hv_store(row, "Estimate", 8, newSVnv(second.beta[j]), 0);
-					hv_store(row, "Std. Error", 10, newSVnv(se), 0);
+					hv_store(row, "Estimate", 8, newSVnv(lm_unscale(second.beta[j], col_exp, j)), 0);
+					hv_store(row, "Std. Error", 10, newSVnv(lm_unscale(se, col_exp, j)), 0);
 					hv_store(row, "t value", 7, newSVnv(t), 0);
 					hv_store(row, "Pr(>|t|)", 8, newSVnv(get_t_pvalue(t, (NV)df_res, "two.sided")), 0);
-					av_push(ci, newSVnv(second.beta[j] - tq * se));
-					av_push(ci, newSVnv(second.beta[j] + tq * se));
+					av_push(ci, newSVnv(lm_unscale(second.beta[j] - tq * se, col_exp, j)));
+					av_push(ci, newSVnv(lm_unscale(second.beta[j] + tq * se, col_exp, j)));
 					LM_NSTORE(PX.design, conf, nm, newRV_noinc((SV *)ci));
 					for (size_t l = 0; l < px; l++) {
 						const char *n2 = mf_colname(&PX, l);
-						if (!second.aliased[l]) LM_NSTORE(PX.design, vr, n2, newSVnv(V[j * px + l]));
+						if (!second.aliased[l]) LM_NSTORE(PX.design, vr, n2, newSVnv(lm_unscale2(V[j * px + l], col_exp, j, l)));
 					}
 					LM_NSTORE(PX.design, vcov, nm, newRV_noinc((SV *)vr));
 				}
@@ -42963,8 +43146,7 @@ SV *ivreg(...)
 			vcov: summary.ivreg()'s car::linearHypothesis()*/
 			{
 				size_t q = 0, *idx;
-				NV *Vs, stat = 0.0;
-				bool *al;
+				NV stat;
 				HV *t = newHV();
 				Newx(idx, px ? px : 1, size_t); SAVEFREEPV(idx);
 				for (j = 0; j < px; j++) {
@@ -42972,13 +43154,7 @@ SV *ivreg(...)
 					if (intercept && PX.design->col[j + PX.col0].ncomp == 0) continue;
 					idx[q++] = j;
 				}
-				Newx(Vs, q ? q * q : 1, NV); SAVEFREEPV(Vs);
-				Newx(al, q ? q : 1, bool); SAVEFREEPV(al);
-				for (j = 0; j < q; j++) for (size_t l = 0; l < q; l++) Vs[j * q + l] = V[idx[j] * px + idx[l]];
-				sweep_matrix_ols(Vs, q, al);
-				for (j = 0; j < q; j++) for (size_t l = 0; l < q; l++)
-					if (!al[j] && !al[l]) stat += second.beta[idx[j]] * Vs[j * q + l] * second.beta[idx[l]];
-				stat /= (NV)q;
+				stat = wald_quad(V, px, idx, q, second.beta) / (NV)q;
 				hv_stores(t, "statistic", newSVnv(stat));
 				hv_stores(t, "df1", newSVuv((UV)q));
 				hv_stores(t, "df2", newSViv(df_res));
@@ -43167,6 +43343,8 @@ SV *lmer(...)
 			if (!lmm_eval(&mm, theta, XtVX, Xa, beta, al, &r2, &ld, u)) croak("lmer: the model could not be factored at its optimum");
 			crit = lmm_crit(&mm, theta);
 			for (j = 0; j < p; j++) if (!al[j]) rank++;
+			// REML's log|X'V^-1X| is in the units of X: 2 log 2**e more for each column divided by 2**e
+			if (reml && F.ex) for (j = 0; j < p; j++) if (!al[j]) crit += 2.0 * (NV)F.ex[j] * nv_log(2.0);
 			sigma = nv_sqrt(r2 / (reml ? (NV)(n - rank) : (NV)n));
 			memcpy(V, XtVX, p * p * sizeof(NV));
 			{
@@ -43178,7 +43356,8 @@ SV *lmer(...)
 
 			/*Satterthwaite, lmerTest's contest1D(): df = 2 (c'Vc)^2 / (g'A g),
 			A = 2 H^-1 with H the Hessian of the deviance in varpar =
-			(theta, sigma) and g the gradient of c'Vc there.*/
+			(theta, sigma) and g the gradient of c'Vc there; see lmm_vp_fn()
+			for the units.*/
 			{
 				size_t nv = ntheta + 1;
 				NV *vp, *H, *Ainv, *gj;
@@ -43189,8 +43368,10 @@ SV *lmer(...)
 				Newx(H, nv * nv, NV); SAVEFREEPV(H);
 				Newx(Ainv, nv * nv, NV); SAVEFREEPV(Ainv);
 				Newx(gj, nv, NV); SAVEFREEPV(gj);
-				memcpy(vp, theta, ntheta * sizeof(NV)); vp[ntheta] = sigma;
-				lmm_fd(&mm, lmm_vp_fn, &ntheta, vp, nv, NULL, H);
+				memcpy(vp, theta, ntheta * sizeof(NV)); vp[ntheta] = 1.0;
+				LmmVpCtx vpc;
+				vpc.ntheta = ntheta; vpc.sigma = sigma;
+				lmm_fd(&mm, lmm_vp_fn, &vpc, vp, nv, NULL, H);
 				memcpy(Ainv, H, nv * nv * sizeof(NV));
 				{
 					bool *alh;
@@ -43201,7 +43382,7 @@ SV *lmer(...)
 					const char *nm = mf_colname(&PF, j);
 					HV *row = newHV();
 					av_push(terms_av, LM_NSV(PF.design, nm));
-					LM_NSTORE(PF.design, coef, nm, newSVnv(al[j] ? NV_NAN : beta[j]));
+					LM_NSTORE(PF.design, coef, nm, newSVnv(al[j] ? NV_NAN : lm_unscale(beta[j], F.ex, j)));
 					if (al[j]) {
 						hv_store(row, "Estimate", 8, newSVpv("NaN", 0), 0);
 					} else {
@@ -43212,21 +43393,24 @@ SV *lmer(...)
 						ctx.ntheta = ntheta; ctx.j = j; ctx.l = j;
 						lmm_fd(&mm, lmm_vcov_fn, &ctx, vp, nv, gj, NULL);
 						for (size_t a = 0; a < nv; a++) for (size_t b2 = 0; b2 < nv; b2++) gAg += gj[a] * 2.0 * Ainv[a * nv + b2] * gj[b2];
-						if (ok_h && gAg > 0.0) df = 2.0 * V[j * p + j] * V[j * p + j] / gAg;
-						hv_store(row, "Estimate", 8, newSVnv(beta[j]), 0);
-						hv_store(row, "Std. Error", 10, newSVnv(se), 0);
+						if (ok_h && gAg > 0.0) {
+							const NV v = lmm_vcov_fn(&mm, vp, &ctx);
+							df = 2.0 * v * v / gAg;
+						}
+						hv_store(row, "Estimate", 8, newSVnv(lm_unscale(beta[j], F.ex, j)), 0);
+						hv_store(row, "Std. Error", 10, newSVnv(lm_unscale(se, F.ex, j)), 0);
 						hv_store(row, "df", 2, newSVnv(df), 0);
 						hv_store(row, "t value", 7, newSVnv(t), 0);
 						hv_store(row, "Pr(>|t|)", 8, newSVnv(nv_isnan(df) ? NV_NAN : get_t_pvalue(t, df, "two.sided")), 0);
 						{
 							NV tq = nv_isnan(df) ? NV_NAN : qt_tail(df, (1.0 - conf_level) / 2.0);
-							av_push(ci, newSVnv(beta[j] - tq * se));
-							av_push(ci, newSVnv(beta[j] + tq * se));
+							av_push(ci, newSVnv(lm_unscale(beta[j] - tq * se, F.ex, j)));
+							av_push(ci, newSVnv(lm_unscale(beta[j] + tq * se, F.ex, j)));
 							LM_NSTORE(PF.design, conf, nm, newRV_noinc((SV *)ci));
 						}
 						for (size_t l = 0; l < p; l++) {
 							const char *n2 = mf_colname(&PF, l);
-							if (!al[l]) LM_NSTORE(PF.design, vr, n2, newSVnv(V[j * p + l]));
+							if (!al[l]) LM_NSTORE(PF.design, vr, n2, newSVnv(lm_unscale2(V[j * p + l], F.ex, j, l)));
 						}
 						LM_NSTORE(PF.design, vcov, nm, newRV_noinc((SV *)vr));
 					}
@@ -43238,12 +43422,16 @@ SV *lmer(...)
 				hv_store(res, "conf_int", 8, newRV_noinc((SV *)conf), 0);
 				hv_store(res, "terms", 5, newRV_noinc((SV *)terms_av), 0);
 			}
+			NV *theta_u; //theta in the caller's units; the singular test below reads theta, which a column's units do not move
+			Newx(theta_u, ntheta, NV); SAVEFREEPV(theta_u);
+			memcpy(theta_u, theta, ntheta * sizeof(NV));
+			lmm_theta_unscale(&F, &mm, theta_u);
 			// variance components, lme4's VarCorr(): sigma^2 T_k T_k'
 			{
 				AV *vc = newAV(); //one entry per random-effects term, in formula order
 				AV *th = newAV();
 				NV *T;
-				for (j = 0; j < ntheta; j++) av_push(th, newSVnv(theta[j]));
+				for (j = 0; j < ntheta; j++) av_push(th, newSVnv(theta_u[j]));
 				hv_store(res, "theta", 5, newRV_noinc((SV *)th), 0);
 				for (size_t k = 0; k < nre; k++) {
 					size_t q = terms[k].q;
@@ -43256,7 +43444,7 @@ SV *lmer(...)
 						const char *cn = mf_colname(&PR[k], a);
 						for (size_t c = 0; c < q; c++) v += T[a * q + c] * T[a * q + c];
 						av_push(nm, LM_NSV(PR[k].design, cn));
-						LM_NSTORE(PR[k].design, sd, cn, newSVnv(sigma * nv_sqrt(v)));
+						LM_NSTORE(PR[k].design, sd, cn, newSVnv(lm_unscale(sigma * nv_sqrt(v), F.ez[k], a)));
 					}
 					for (size_t a = 0; a < q; a++) {
 						AV *r = newAV();
@@ -43626,7 +43814,9 @@ SV *glmer(...)
 					LM_NSTORE(F.PF.design, coef, nm, newSVnv(NV_NAN));
 					hv_store(row, "Estimate", 8, newSVpv("NaN", 0), 0);
 				} else {
-					const NV est = beta[jr], se = nv_sqrt(V[jr * pr + jr]), z = est / se;
+					const NV se_s = nv_sqrt(V[jr * pr + jr]), z = beta[jr] / se_s;
+					const NV est = lm_unscale(beta[jr], F.ex, j), se = lm_unscale(se_s, F.ex, j);
+					const NV lo = lm_unscale(beta[jr] - zcrit * se_s, F.ex, j), hi = lm_unscale(beta[jr] + zcrit * se_s, F.ex, j);
 					HV *vr = newHV(), *er = newHV();
 					AV *ci = newAV();
 					LM_NSTORE(F.PF.design, coef, nm, newSVnv(est));
@@ -43634,18 +43824,18 @@ SV *glmer(...)
 					hv_store(row, "Std. Error", 10, newSVnv(se), 0);
 					hv_store(row, "z value", 7, newSVnv(z), 0);
 					hv_store(row, "Pr(>|z|)", 8, newSVnv(2.0 * approx_pnorm(-nv_fabs(z))), 0);
-					hv_store(row, "CI_lower", 8, newSVnv(est - zcrit * se), 0);
-					hv_store(row, "CI_upper", 8, newSVnv(est + zcrit * se), 0);
-					av_push(ci, newSVnv(est - zcrit * se));
-					av_push(ci, newSVnv(est + zcrit * se));
+					hv_store(row, "CI_lower", 8, newSVnv(lo), 0);
+					hv_store(row, "CI_upper", 8, newSVnv(hi), 0);
+					av_push(ci, newSVnv(lo));
+					av_push(ci, newSVnv(hi));
 					LM_NSTORE(F.PF.design, conf, nm, newRV_noinc((SV *)ci));
 					hv_stores(er, "estimate", newSVnv(nv_exp(est)));
-					hv_stores(er, "conf_low", newSVnv(nv_exp(est - zcrit * se)));
-					hv_stores(er, "conf_high", newSVnv(nv_exp(est + zcrit * se)));
+					hv_stores(er, "conf_low", newSVnv(nv_exp(lo)));
+					hv_stores(er, "conf_high", newSVnv(nv_exp(hi)));
 					LM_NSTORE(F.PF.design, ex, nm, newRV_noinc((SV *)er));
 					for (size_t l = 0, lr = 0; l < p; l++) {
 						if (dropped[l]) continue;
-						LM_NSTORE(F.PF.design, vr, mf_colname(&F.PF, l), newSVnv(V[jr * pr + lr]));
+						LM_NSTORE(F.PF.design, vr, mf_colname(&F.PF, l), newSVnv(lm_unscale2(V[jr * pr + lr], F.ex, j, l)));
 						lr++;
 					}
 					LM_NSTORE(F.PF.design, vcov, nm, newRV_noinc((SV *)vr));
@@ -43660,11 +43850,15 @@ SV *glmer(...)
 			hv_store(res, "exp", 3, newRV_noinc((SV *)ex), 0);
 			hv_store(res, "terms", 5, newRV_noinc((SV *)terms_av), 0);
 		}
+		NV *theta_u; //theta in the caller's units, as in lmer()
+		Newx(theta_u, nt ? nt : 1, NV); SAVEFREEPV(theta_u);
+		memcpy(theta_u, theta, nt * sizeof(NV));
+		lmm_theta_unscale(&Fr, &mm, theta_u);
 		// variance components, VarCorr(): T_k T_k', no residual scale
 		{
 			AV *vc = newAV(), *th = newAV();
 			NV *T;
-			for (size_t j = 0; j < nt; j++) av_push(th, newSVnv(theta[j]));
+			for (size_t j = 0; j < nt; j++) av_push(th, newSVnv(theta_u[j]));
 			hv_store(res, "theta", 5, newRV_noinc((SV *)th), 0);
 			for (size_t k = 0; k < Fr.nre; k++) {
 				const size_t q = mm.term[k].q;
@@ -43677,7 +43871,7 @@ SV *glmer(...)
 					const char *cn = mf_colname(&Fr.PR[k], a);
 					for (size_t c = 0; c < q; c++) v += T[a * q + c] * T[a * q + c];
 					av_push(nm, LM_NSV(Fr.PR[k].design, cn));
-					LM_NSTORE(Fr.PR[k].design, sd, cn, newSVnv(nv_sqrt(v)));
+					LM_NSTORE(Fr.PR[k].design, sd, cn, newSVnv(lm_unscale(nv_sqrt(v), F.ez[k], a)));
 				}
 				for (size_t a = 0; a < q; a++) {
 					AV *r = newAV();
@@ -47350,7 +47544,7 @@ PPCODE:
 		glm_var_spec(aTHX_ "coxph", "offset",  offset_sv,  R.ordered, R.n, &so);
 		if (start_sv || strata_sv) usage_croak(aTHX_ "coxph", "with a formula, give start in Surv() and strata in strata()");
 		R.req[R.nreq++] = &sw; R.req[R.nreq++] = &so;
-		mf_part(aTHX_ "coxph", fnew, &R, TRUE, xlev, &P);
+		mf_part(aTHX_ "coxph", fnew, &R, FALSE, TRUE, xlev, &P);
 		p = P.p;
 		Newx(X, lm_cells(aTHX_ "coxph", R.n, p), NV); SAVEFREEPV(X);
 		Newx(T1, R.n ? R.n : 1, NV);  SAVEFREEPV(T1);
@@ -47480,6 +47674,9 @@ PPCODE:
 		Newx(d.sbeg, nstrata + 1, size_t); SAVEFREEPV(d.sbeg);
 		Newx(d.skip, n, bool); SAVEFREEPV(d.skip);
 		cox_prepare(&d);
+		/*After the centering, since the centered column is what the information
+		is made of: a time in seconds since 1970 is 1.7e9 and may vary by 1.*/
+		const int *col_exp = lm_scale_design(aTHX_ X, n, p, LM_EXP_SWEEP); // X, beta, V and Vr are in these units until they are reported
 		cox_work_alloc(aTHX_ &wk, n, p);
 		Newxz(beta, p, NV);     SAVEFREEPV(beta);
 		Newx(V, p * p, NV);     SAVEFREEPV(V);
@@ -47488,8 +47685,7 @@ PPCODE:
 		for (j = 0; j < p; j++) if (!aliased[j]) rank++;
 		for (i = 0; i < n; i++) if (EV[i]) nevent++;
 		if (robust) {
-			NV *u0, *M0, *eta0, *Mi;
-			bool *al0;
+			NV *u0, *M0, *eta0;
 			Newx(Vr, p * p, NV); SAVEFREEPV(Vr);
 			/*wk.eta holds the linear predictor at the estimate; the aliased
 			columns' NaN coefficients never reached it (cox_newton() only
@@ -47498,16 +47694,10 @@ PPCODE:
  //robust score test at beta = 0, survival's rscore
 			Newx(u0, p, NV); SAVEFREEPV(u0);
 			Newx(M0, p * p, NV); SAVEFREEPV(M0);
-			Newx(Mi, p * p, NV); SAVEFREEPV(Mi);
 			Newxz(eta0, n, NV); SAVEFREEPV(eta0);
-			Newx(al0, p, bool); SAVEFREEPV(al0);
 			cox_robust(aTHX_ &d, &wk, eta0, NULL, aliased, CL, G, M0, u0);
-			memcpy(Mi, M0, p * p * sizeof(NV));
-			sweep_matrix_ols(Mi, p, al0);
 			{
-				NV rs = 0.0;
-				for (j = 0; j < p; j++) for (size_t l = 0; l < p; l++)
-					if (!al0[j] && !al0[l]) rs += u0[j] * Mi[j * p + l] * u0[l];
+				const NV rs = wald_quad(M0, p, NULL, p, u0);
 				HV *t = newHV();
 				hv_stores(t, "statistic", newSVnv(rs));
 				hv_stores(t, "df", newSVuv((UV)rank));
@@ -47521,32 +47711,31 @@ PPCODE:
 			const NV *Vu = robust ? Vr : V;
 			AV *var_av = newAV(), *nvar_av = robust ? newAV() : NULL;
 			HV *vcov_hv = newHV();
-			NV wald = 0.0;
-			NV *Vi;
-			bool *alw;
+			NV wald;
+			size_t *idx, q = 0;
 			for (j = 0; j < p; j++) {
-				NV b = beta[j];
+				const NV b = lm_unscale(beta[j], col_exp, j);
 				NV sek = (!aliased[j] && Vu[j * p + j] > 0.0) ? nv_sqrt(Vu[j * p + j]) : NV_NAN;
-				NV zk = b / sek;
+				NV zk = beta[j] / sek;
 				AV *cik = newAV(), *vr = newAV(), *nvr = NULL;
 				HV *vh = newHV();
 				av_push(coef, newSVnv(b));
 				av_push(hr,   newSVnv(nv_exp(b)));
-				av_push(se,   newSVnv(sek));
+				av_push(se,   newSVnv(lm_unscale(sek, col_exp, j)));
 				av_push(zv,   newSVnv(zk));
 				av_push(pv,   newSVnv(2.0 * approx_pnorm(-nv_fabs(zk))));
-				av_push(cik, newSVnv(nv_exp(b - zc * sek)));
-				av_push(cik, newSVnv(nv_exp(b + zc * sek)));
+				av_push(cik, newSVnv(nv_exp(lm_unscale(beta[j] - zc * sek, col_exp, j))));
+				av_push(cik, newSVnv(nv_exp(lm_unscale(beta[j] + zc * sek, col_exp, j))));
 				av_push(ci, newRV_noinc((SV *)cik));
 				av_push(nm, lm_name_sv(aTHX_ cutf8, cnames[j]));
 				lm_name_store(aTHX_ cutf8, coef_hv, cnames[j], newSVnv(b));
-				if (nse) av_push(nse, newSVnv(!aliased[j] && V[j * p + j] > 0.0 ? nv_sqrt(V[j * p + j]) : NV_NAN));
+				if (nse) av_push(nse, newSVnv(!aliased[j] && V[j * p + j] > 0.0 ? lm_unscale(nv_sqrt(V[j * p + j]), col_exp, j) : NV_NAN));
 				if (robust) nvr = newAV();
 				for (size_t l = 0; l < p; l++) {
-					av_push(vr, newSVnv(Vu[j * p + l]));
-					if (nvr) av_push(nvr, newSVnv(V[j * p + l]));
+					av_push(vr, newSVnv(lm_unscale2(Vu[j * p + l], col_exp, j, l)));
+					if (nvr) av_push(nvr, newSVnv(lm_unscale2(V[j * p + l], col_exp, j, l)));
 					if (!aliased[j] && !aliased[l])
-						lm_name_store(aTHX_ cutf8, vh, cnames[l], newSVnv(Vu[j * p + l]));
+						lm_name_store(aTHX_ cutf8, vh, cnames[l], newSVnv(lm_unscale2(Vu[j * p + l], col_exp, j, l)));
 				}
 				av_push(var_av, newRV_noinc((SV *)vr));
 				if (nvr) av_push(nvar_av, newRV_noinc((SV *)nvr));
@@ -47554,13 +47743,9 @@ PPCODE:
 				else SvREFCNT_dec((SV *)vh);
 			}
  //Wald test on the reported variance, coxph.wtest()
-			Newx(Vi, p * p, NV); SAVEFREEPV(Vi);
-			Newx(alw, p, bool); SAVEFREEPV(alw);
-			for (j = 0; j < p * p; j++) Vi[j] = Vu[j];
-			for (j = 0; j < p; j++) if (aliased[j]) for (size_t l = 0; l < p; l++) { Vi[j * p + l] = 0.0; Vi[l * p + j] = 0.0; }
-			sweep_matrix_ols(Vi, p, alw);
-			for (j = 0; j < p; j++) for (size_t l = 0; l < p; l++)
-				if (!alw[j] && !alw[l]) wald += beta[j] * Vi[j * p + l] * beta[l];
+			Newx(idx, p, size_t); SAVEFREEPV(idx);
+			for (j = 0; j < p; j++) if (!aliased[j]) idx[q++] = j;
+			wald = wald_quad(Vu, p, idx, q, beta);
 			{
 				HV *t = newHV();
 				hv_stores(t, "statistic", newSVnv(wald));
@@ -48767,7 +48952,7 @@ SV *lm(...)
 			for (size_t i = 0; i < n; i++) SAVEFREEPV(row_names[i]);
 			rownames_unique(aTHX_ "lm", row_names, n);
 		}
-		lm_formula_terms(aTHX_ rhs, &lhs, data_hoa, row_hashes, n, has_intercept, "lm",
+		lm_formula_terms(aTHX_ rhs, &lhs, TRUE, data_hoa, row_hashes, n, has_intercept, "lm",
 		                 &terms, &num_terms, &uniq_terms, &num_uniq, &off_terms, &noff);
 		if (off_terms) {
 			SAVEFREEPV(off_terms);
@@ -48832,7 +49017,7 @@ SV *lm(...)
 
 	On return XtX holds (X'X)^-1 with the aliased rows and columns zero, as the
 	sweep left it, and only its diagonal is read below.*/
-		const int *col_exp = lm_scale_design(aTHX_ X, valid_n, p); // X, beta and XtX are in these units until they are reported
+		const int *col_exp = lm_scale_design(aTHX_ X, valid_n, p, LM_EXP_MAX); // X, beta and XtX are in these units until they are reported
 		if (p > 1 && (p - 1) / 2 >= ((size_t)-1 / sizeof(NV)) / p)
 			croak("lm: design too wide (%" UVuf " columns)", (UV)p); //the packed triangle would wrap a 32-bit size_t
 		Newx(aliased, p ? p : 1, bool); SAVEFREEPV(aliased);
@@ -53374,7 +53559,7 @@ CODE:
 	MfPart P;
 	HV *xlev = (HV *)sv_2mortal((SV *)newHV());
 	mf_rows(aTHX_ "vif", data_sv, FALSE, &R);
-	mf_part(aTHX_ "vif", formula, &R, FALSE, xlev, &P);
+	mf_part(aTHX_ "vif", formula, &R, TRUE, FALSE, xlev, &P);
 	if (P.noff) croak("vif: offset() is not supported");
 	const LmDesign *ds = P.design; //not restrict: mf_row() writes its raw[] scratch through P.design
 	const size_t pc = ds->ncol; //every column, the intercept's included

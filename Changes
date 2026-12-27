@@ -77,6 +77,46 @@ Revision history for Stats-LikeR
    those rows were dropped. Read such a file with read_table()'s
    na_strings.
 
+ [The response as a predictor of itself is dropped, with a warning]
+
+ - `y ~ y + x` fitted y to itself, a perfect fit that means nothing. Every
+   function that takes a formula now drops a term that is the response,
+   and warns, as R does: lm(), glm(), aov(), anova(), vif(), svyglm(),
+   ivreg(), zerotrunc(), hurdle(), lmer() and glmer(). An interaction the
+   response is in stays, as in R, and is named with the response first:
+   `y ~ x:y` has the coefficient "y:x", where it was "x:y".
+
+ [Predictors of any magnitude, in the other functions that fit a formula]
+
+ - svyglm(), ivreg(), zerotrunc(), hurdle(), coxph(), lmer() and glmer()
+   now divide a very large or very small column by a power of two for the
+   fit, as lm() and glm() do, and report its coefficient in the column's
+   own units. Ordinary columns are fitted as before, but for the random
+   slopes below.
+ - zerotrunc(), hurdle(), coxph(), lmer() and glmer() took a column of
+   values near 1e-18 for a column of zeros. Its coefficient was NaN, and
+   the others were those of a model without it, with no warning.
+ - All seven gave NaN, or died, for a column past about 1e154. svyglm()
+   and ivreg() did so below 1e-154 too, where ivreg() also warned that its
+   instruments were collinear.
+ - The Wald test of coxph() and ivreg() left out a coefficient whose
+   variance was below 1e-24, such as that of a column of values near
+   1e12, or any with a response near 1e-12 in ivreg(). ivreg()'s
+   Wu-Hausman statistic was 0 there with a robust vcov, and coxph()'s
+   robust score test was 0 for case weights near 1e-12.
+ - lmer()'s Satterthwaite degrees of freedom were wrong when sigma was
+   below 1e-3, a response in small units: 1.31 for 17 with sleepstudy's
+   response times 1e-6, and so p = 0.06 for 3e-6. They were NaN when
+   sigma was past about 1e13. They no longer depend on the units.
+ - lmer() and glmer() stopped short of the optimum when a random slope's
+   column was large. With a column that reaches 5000, lmer()'s standard
+   error was 2e-5 off and its degrees of freedom were wrong by a factor of
+   3, or NaN; with one that reaches 320, glmer()'s standard error was 2e-3
+   off. `converged` was 0. A random-effects column that reaches 16, or
+   stays below 1/32, is now scaled, so its fit does not depend on its
+   units, and neither does `singular`, which was 1 for any slope on a
+   large enough column.
+
  [predict(): every row of the new data must have the model's columns]
 
  - predict() looked for the model's columns in the first row of an array
@@ -85,6 +125,10 @@ Revision history for Stats-LikeR
    in a hash of hashes the first row changes from run to run. The error
    now comes whichever row lacks the key, and names the row. A key whose
    value is undef is a missing value and gives NaN, as before.
+ - A column the model uses only in a call such as I(x^2), in a product of
+   numeric columns such as x:z, or in an offset was never looked for, and
+   every prediction was NaN when the new data lacked it. That is now the
+   same error, as in R.
  - The new data's columns must now have one length, as lm() requires.
    predict() took the number of rows from whichever entry perl's hash
    order gave first, so the same call returned more or fewer predictions

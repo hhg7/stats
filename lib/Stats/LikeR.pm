@@ -5986,10 +5986,20 @@ sub vif {
 		_usage_error('vif', 'expected a formula string or an array ref of predictors');
 	}
 	# the XS croaks from this line, so its messages would name a line of this
-	# file; vif()'s own messages carry no location, and neither do these
-	my $ds = eval { _vif_design($data, $formula) };
+	# file; vif()'s own messages carry no location, and neither do these or its
+	# warnings
+	my @warned;
+	my $ds = do {
+		local $SIG{__WARN__} = sub { push @warned, $_[0] };
+		eval { _vif_design($data, $formula) };
+	};
+	my $died = $@; # a caller's handler, run by the warn, may change $@
+	for my $w (@warned) {
+		$w =~ s/ at \S+ line \d+\.\n\z/\n/;
+		warn $w;
+	}
 	if (!$ds) {
-		(my $e = $@) =~ s/ at \S+ line \d+\.\n\z/\n/;
+		(my $e = $died) =~ s/ at \S+ line \d+\.\n\z/\n/;
 		die $e;
 	}
 	die 'vif: there are aliased coefficients in the model (' . join(', ', @{ $ds->{aliased} }) . ")\n"
@@ -14333,6 +14343,14 @@ every non-empty subset of the three (C<a>, C<b>, C<c>, C<a:b>, C<a:c>, C<b:c>,
 C<a:b:c>), ordered by degree as R's C<terms()> orders them. Writing C<a:b> directly
 gives just that one product.
 
+A term that is the response itself is dropped with a warning, as in R, so
+C<y ~ y + x> fits C<y ~ x>. The same expression counts too: C<log(y) ~ log(y) + x>
+fits C<log(y) ~ x>. An interaction that the response is in stays, and so does any
+other expression in it, such as C<I(y^2)>. Every function that takes a formula
+follows this rule, except where R does not: C<coxph> keeps a time that is also a
+predictor, and the response may be an instrument in C<ivreg>, a regressor in
+C<hurdle>'s zero part, or a random slope in C<lmer> and C<glmer>.
+
 Either side of an interaction may be a string (categorical) column, in which
 case it expands to indicator columns the same way a main effect does:
 C<len ~ dose * supp> yields C<dose>, C<suppVC> and C<dose:suppVC>.
@@ -14364,7 +14382,8 @@ equations, so it loses digits only in proportion to the condition number of X,
 not to its square. A step of iterative refinement follows, and is kept only when
 it does not lengthen the residual. A column of any magnitude can be fitted: one
 whose squares would overflow or underflow is scaled by a power of two first, and
-its coefficient is scaled back. Columns are tested left to right, and one is aliased —
+its coefficient is scaled back. C<glm>, C<svyglm>, C<ivreg>, C<zerotrunc>, C<hurdle>,
+C<coxph>, C<lmer> and C<glmer> do the same. Columns are tested left to right, and one is aliased —
 reported as C<NaN>, R's C<NA> — when what the columns before it leave of it has a
 norm below 1e-7 of its own: C<lm.fit()>'s C<tol>. C<glm> uses the same fit on each
 iteration's weighted least squares, with C<glm.fit()>'s tolerance,
@@ -14584,7 +14603,12 @@ C<fitted_values> (including the predicted random effects), C<sigma> (residual
 sd), C<theta> (C<lme4>'s relative covariance factor, C<getME(fit, "theta")>),
 C<REML> or C<deviance> (the criterion minimised), C<loglik>, C<AIC>, C<BIC>,
 C<nobs>, C<reml>, C<converged> and C<singular> (a variance component on its
-boundary, C<lme4>'s "singular fit"). C<varcor> is C<VarCorr()>: one entry per
+boundary, C<lme4>'s "singular fit": a diagonal entry of C<theta> below 1e-4).
+A random-effects column whose largest value is 16 or more, or below 1/32, is
+divided by a power of two for the fit, and so for that test. The units of such
+a column therefore change neither the fit nor C<singular>; C<lme4> stops short of
+the optimum when they are large, and calls the fit singular when C<theta> is
+small in them. C<varcor> is C<VarCorr()>: one entry per
 random-effects term, in formula order, each with C<group>, C<levels>, C<names>,
 C<sd> by name and the correlation matrix C<corr>.
 
@@ -16068,18 +16092,17 @@ or C<I()> transforms.
 =item * A prediction comes back as B<NaN> when a term can't be evaluated in its row: a
 value is C<undef>, or makes the term undefined.
 
-=item * Every row of an AoH or a HoH must have a key for each factor and each numeric
-column that is a term by itself or is crossed with a factor. C<predict> dies
+=item * Every row of an AoH or a HoH must have a key for each column the model uses,
+including one inside a call such as C<I(x^2)> or in an offset. C<predict> dies
 naming the column and the row when a key is absent, whichever row it is; give a
-missing value as C<undef>. A column used only inside a call such as C<I(x^2)>, in
-a product of numeric columns such as C<x:z>, or in an offset is not checked, and
-its absence gives NaN.
+missing value as C<undef>. A term whose coefficient is NaN (aliased) needs no
+column.
 
 =item * The columns of a HoA must all have the same length, the ones the model does not
 use included, as for C<lm>. The row-name column may be shorter, and the rows
 past its end are numbered. A hash with any array in it is a HoA, and its
-entries that are not arrays are ignored; C<predict> dies if one is a column it
-looks for.
+entries that are not arrays are ignored; C<predict> dies if the model uses one
+as a column.
 
 =item * B<Factors are a limitation.> The fitted object stores only the dummy term
 I<names> (e.g. C<genderM>), not the underlying factor levels, so C<predict>

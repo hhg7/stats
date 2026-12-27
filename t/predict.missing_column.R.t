@@ -17,7 +17,7 @@
 # stops with "arguments imply differing number of rows: 4, 3".
 #
 # TOLERANCE: 1e-9 relative, that of t/predict.offset.R.t.  The worst
-# disagreement seen was 2e-15 on a double build.
+# disagreement seen was 4e-14 on a double build.
 require 5.010; use strict; use warnings FATAL => 'all';
 use Test::More;
 use Test::LeakTrace 'no_leaks_ok';
@@ -89,6 +89,156 @@ my %E = (
 			[14.14553571428571, 17.985595238095236, 20.868571428571432, undef],
 		],
 	},
+	'I(dose^2)' => {
+		all => [14.588660714285709, 16.14511904761904, 20.592142857142854, 26.817976190476188],
+		dose => [
+			[undef, 16.14511904761904, 20.592142857142854, 26.817976190476188],
+			[14.588660714285709, undef, 20.592142857142854, 26.817976190476188],
+			[14.588660714285709, 16.14511904761904, undef, 26.817976190476188],
+			[14.588660714285709, 16.14511904761904, 20.592142857142854, undef],
+		],
+	},
+	'I(1e-1*dose+2.5)' => {
+		all => [14.745178571429022, 17.186071428571893, 22.067857142857605, 26.949642857143346],
+		dose => [
+			[undef, 17.186071428571893, 22.067857142857605, 26.949642857143346],
+			[14.745178571429022, undef, 22.067857142857605, 26.949642857143346],
+			[14.745178571429022, 17.186071428571893, undef, 26.949642857143346],
+			[14.745178571429022, 17.186071428571893, 22.067857142857605, undef],
+		],
+	},
+	'log(dose) + supp' => {
+		all => [13.74783030767049, 20.663333333333334, 21.495330307670496, 28.410833333333336],
+		dose => [
+			[undef, 20.663333333333334, 21.495330307670496, 28.410833333333336],
+			[13.74783030767049, undef, 21.495330307670496, 28.410833333333336],
+			[13.74783030767049, 20.663333333333334, undef, 28.410833333333336],
+			[13.74783030767049, 20.663333333333334, 21.495330307670496, undef],
+		],
+		supp => [
+			[undef, 20.663333333333334, 21.495330307670496, 28.410833333333336],
+			[13.74783030767049, undef, 21.495330307670496, 28.410833333333336],
+			[13.74783030767049, 20.663333333333334, undef, 28.410833333333336],
+			[13.74783030767049, 20.663333333333334, 21.495330307670496, undef],
+		],
+	},
+	'sqrt(abs(z - dose))' => {
+		all => [19.301498104394035, 18.839578307167002, 18.658779555450963, 19.36331708092349],
+		dose => [
+			[undef, 18.839578307167002, 18.658779555450963, 19.36331708092349],
+			[19.301498104394035, undef, 18.658779555450963, 19.36331708092349],
+			[19.301498104394035, 18.839578307167002, undef, 19.36331708092349],
+			[19.301498104394035, 18.839578307167002, 18.658779555450963, undef],
+		],
+		z => [
+			[undef, 18.839578307167002, 18.658779555450963, 19.36331708092349],
+			[19.301498104394035, undef, 18.658779555450963, 19.36331708092349],
+			[19.301498104394035, 18.839578307167002, undef, 19.36331708092349],
+			[19.301498104394035, 18.839578307167002, 18.658779555450963, undef],
+		],
+	},
+	'dose:z' => {
+		all => [14.757468189839321, 17.281117612457816, 21.246852419429736, 18.002160304634529],
+		dose => [
+			[undef, 17.281117612457816, 21.246852419429736, 18.002160304634529],
+			[14.757468189839321, undef, 21.246852419429736, 18.002160304634529],
+			[14.757468189839321, 17.281117612457816, undef, 18.002160304634529],
+			[14.757468189839321, 17.281117612457816, 21.246852419429736, undef],
+		],
+		z => [
+			[undef, 17.281117612457816, 21.246852419429736, 18.002160304634529],
+			[14.757468189839321, undef, 21.246852419429736, 18.002160304634529],
+			[14.757468189839321, 17.281117612457816, undef, 18.002160304634529],
+			[14.757468189839321, 17.281117612457816, 21.246852419429736, undef],
+		],
+	},
+	'z:log(dose)' => {
+		all => [17.908678667146194, 18.716066481994456, 22.698888723746681, 21.634072022160659],
+		dose => [
+			[undef, 18.716066481994456, 22.698888723746681, 21.634072022160659],
+			[17.908678667146194, undef, 22.698888723746681, 21.634072022160659],
+			[17.908678667146194, 18.716066481994456, undef, 21.634072022160659],
+			[17.908678667146194, 18.716066481994456, 22.698888723746681, undef],
+		],
+		z => [
+			[undef, 18.716066481994456, 22.698888723746681, 21.634072022160659],
+			[17.908678667146194, undef, 22.698888723746681, 21.634072022160659],
+			[17.908678667146194, 18.716066481994456, undef, 21.634072022160659],
+			[17.908678667146194, 18.716066481994456, 22.698888723746681, undef],
+		],
+	},
+	'supp:I(dose/z)' => {
+		all => [18.75051091204179, 18.150959336029512, 17.71000999088638, 22.416955118291419],
+		dose => [
+			[undef, 18.150959336029512, 17.71000999088638, 22.416955118291419],
+			[18.75051091204179, undef, 17.71000999088638, 22.416955118291419],
+			[18.75051091204179, 18.150959336029512, undef, 22.416955118291419],
+			[18.75051091204179, 18.150959336029512, 17.71000999088638, undef],
+		],
+		supp => [
+			[undef, 18.150959336029512, 17.71000999088638, 22.416955118291419],
+			[18.75051091204179, undef, 17.71000999088638, 22.416955118291419],
+			[18.75051091204179, 18.150959336029512, undef, 22.416955118291419],
+			[18.75051091204179, 18.150959336029512, 17.71000999088638, undef],
+		],
+		z => [
+			[undef, 18.150959336029512, 17.71000999088638, 22.416955118291419],
+			[18.75051091204179, undef, 17.71000999088638, 22.416955118291419],
+			[18.75051091204179, 18.150959336029512, undef, 22.416955118291419],
+			[18.75051091204179, 18.150959336029512, 17.71000999088638, undef],
+		],
+	},
+	'z + offset(dose)' => {
+		all => [18.112700128629683, 18.574791318864776, 19.216185445688168, 19.433397192041383],
+		dose => [
+			[undef, 18.574791318864776, 19.216185445688168, 19.433397192041383],
+			[18.112700128629683, undef, 19.216185445688168, 19.433397192041383],
+			[18.112700128629683, 18.574791318864776, undef, 19.433397192041383],
+			[18.112700128629683, 18.574791318864776, 19.216185445688168, undef],
+		],
+		z => [
+			[undef, 18.574791318864776, 19.216185445688168, 19.433397192041383],
+			[18.112700128629683, undef, 19.216185445688168, 19.433397192041383],
+			[18.112700128629683, 18.574791318864776, undef, 19.433397192041383],
+			[18.112700128629683, 18.574791318864776, 19.216185445688168, undef],
+		],
+	},
+	'supp + offset(z*log(dose))' => {
+		all => [16.318654470373772, 20.594018615277339, 19.732274372034485, 22.673460156957173],
+		dose => [
+			[undef, 20.594018615277339, 19.732274372034485, 22.673460156957173],
+			[16.318654470373772, undef, 19.732274372034485, 22.673460156957173],
+			[16.318654470373772, 20.594018615277339, undef, 22.673460156957173],
+			[16.318654470373772, 20.594018615277339, 19.732274372034485, undef],
+		],
+		supp => [
+			[undef, 20.594018615277339, 19.732274372034485, 22.673460156957173],
+			[16.318654470373772, undef, 19.732274372034485, 22.673460156957173],
+			[16.318654470373772, 20.594018615277339, undef, 22.673460156957173],
+			[16.318654470373772, 20.594018615277339, 19.732274372034485, undef],
+		],
+		z => [
+			[undef, 20.594018615277339, 19.732274372034485, 22.673460156957173],
+			[16.318654470373772, undef, 19.732274372034485, 22.673460156957173],
+			[16.318654470373772, 20.594018615277339, undef, 22.673460156957173],
+			[16.318654470373772, 20.594018615277339, 19.732274372034485, undef],
+		],
+	},
+	'pois_offset' => {
+		all => [5.5714285714285721, 17.234636871508389, 19.500000000000004, 10.340782122905035],
+		supp => [
+			[undef, 17.234636871508389, 19.500000000000004, 10.340782122905035],
+			[5.5714285714285721, undef, 19.500000000000004, 10.340782122905035],
+			[5.5714285714285721, 17.234636871508389, undef, 10.340782122905035],
+			[5.5714285714285721, 17.234636871508389, 19.500000000000004, undef],
+		],
+		z => [
+			[undef, 17.234636871508389, 19.500000000000004, 10.340782122905035],
+			[5.5714285714285721, undef, 19.500000000000004, 10.340782122905035],
+			[5.5714285714285721, 17.234636871508389, undef, 10.340782122905035],
+			[5.5714285714285721, 17.234636871508389, 19.500000000000004, undef],
+		],
+	},
 	'pois' => {
 		all => [13.00893379527747, 17.964356219776143, 19.007279173034178, 29.783974973004586],
 		dose => [
@@ -112,8 +262,9 @@ my $d = {
 	n    => [map { sprintf '%.0f', $_ } @len],
 	supp => [('VC') x 30, ('OJ') x 30],
 	dose => [map { ($_) x 10 } (0.5, 1, 2) x 2],
+	z    => [map { $_ * 7 % 11 + 1 } 0 .. 59],
 };
-my @new = ({ dose => 0.75, supp => 'VC' }, { dose => 1, supp => 'OJ' }, { dose => 1.5, supp => 'VC' }, { dose => 2, supp => 'OJ' });
+my @new = ({ dose => 0.75, supp => 'VC', z => 2 }, { dose => 1, supp => 'OJ', z => 5 }, { dose => 1.5, supp => 'VC', z => 7 }, { dose => 2, supp => 'OJ', z => 3 });
 my @name = qw(r1 r2 r3 r4);
 my $worst = 0;
 sub near {
@@ -135,16 +286,17 @@ my %shape = (
 sub died { my ($f) = @_; return eval { $f->(); 1 } ? 'lived' : $@ }
 
 for my $f (sort keys %E) {
-	my $m = $f eq 'pois' ? glm(formula => 'n ~ dose + supp', data => $d, family => 'poisson', epsilon => 1e-14)
+	my %pois = (pois => 'n ~ dose + supp', pois_offset => 'n ~ supp + offset(log(z))');
+	my $m = $pois{$f} ? glm(formula => $pois{$f}, data => $d, family => 'poisson', epsilon => 1e-14)
 	                     : lm(formula => "len ~ $f", data => $d);
 	for my $s (sort keys %shape) {
 		my ($make, $row) = @{ $shape{$s} };
 		my $p = predict($m, $make->(@new));
 		near([@{$p}{@$row}], $E{$f}{all}, "$f, $s");
-		for my $col (grep { $E{$f}{$_} } qw(dose supp)) {
+		for my $col (grep { $E{$f}{$_} } qw(dose supp z)) {
 			my $kind = $col eq 'supp' ? 'factor column' : 'column';
-			# a numeric column met first inside an interaction says so
-			my $where = qr/(?: \(in interaction\))?/;
+			# where the model uses it, which is checked by itself further down
+			my $where = qr/(?: \(in .+?\))?/;
 			for my $i (0 .. 3) {
 				my @r = map { +{%$_} } @new;
 				$r[$i]{$col} = undef;
@@ -172,18 +324,18 @@ for my $f (sort keys %E) {
 		}
 	}
 	# columns, and one row given by itself
-	my %h = map { my $c = $_; ($c => [map { $_->{$c} } @new]) } qw(dose supp);
+	my %h = map { my $c = $_; ($c => [map { $_->{$c} } @new]) } qw(dose supp z);
 	my $p = predict($m, \%h);
 	near([@{$p}{1 .. 4}], $E{$f}{all}, "$f, HoA");
 	near([predict($m, $new[2])->{1}], [$E{$f}{all}[2]], "$f, one row");
-	for my $col (grep { $E{$f}{$_} } qw(dose supp)) {
+	for my $col (grep { $E{$f}{$_} } qw(dose supp z)) {
 		my %g = %h;
 		delete $g{$col};
 		$g{other} = [1 .. 4];
-		like(died(sub { predict($m, \%g) }), qr/^predict: newdata is missing (?:factor )?column '$col'(?: \(in interaction\))? at /, "$f, HoA: no $col");
+		like(died(sub { predict($m, \%g) }), qr/^predict: newdata is missing (?:factor )?column '$col'(?: \(in .+\))? at /, "$f, HoA: no $col");
 		my %r = (%{ $new[2] }, other => 1);
 		delete $r{$col};
-		like(died(sub { predict($m, \%r) }), qr/^predict: newdata is missing (?:factor )?column '$col'(?: \(in interaction\))? at /, "$f, one row: no $col");
+		like(died(sub { predict($m, \%r) }), qr/^predict: newdata is missing (?:factor )?column '$col'(?: \(in .+\))? at /, "$f, one row: no $col");
 	}
 }
 
@@ -204,6 +356,70 @@ for my $f (sort keys %E) {
 		my @r = map { +{ dose => 1, z => 2, map { ($_ => 'l0') } @f } } 1 .. 3;
 		delete $r[1]{$col};
 		like(died(sub { predict($m, \@r) }), qr/column '$col' in row '2';/, "$col, one of five columns");
+	}
+}
+
+# ---- the message says where the model uses the column
+for my $c (
+	['dose',                     'dose', "column 'dose'"],
+	['supp',                     'supp', "factor column 'supp'"],
+	['I(dose^2)',                'dose', "column 'dose' (in I(dose^2))"],
+	['dose:z',                   'dose', "column 'dose' (in interaction)"],
+	['dose:z',                   'z',    "column 'z' (in interaction)"],
+	['z:log(dose)',              'dose', "column 'dose' (in log(dose))"],
+	['supp:z',                   'z',    "column 'z' (in interaction)"],
+	['supp:log(z)',              'z',    "column 'z' (in log(z))"],
+	['supp + offset(z)',         'z',    "column 'z' (in the offset)"],
+	['supp + offset(dose:z)',    'z',    "column 'z' (in the offset)"],
+	['supp + offset(log(z))',    'z',    "column 'z' (in log(z))"],
+	['supp + offset(z/2)',       'z',    "column 'z' (in I(z/2))"],
+	['I(2*(1e+1-3E-1*z)+.5^z)',  'z',    "column 'z' (in I(2*(1e+1-3E-1*z)+.5^z))"],
+	['I(10-z)',                  'z',    "column 'z' (in I(10-z))"],
+	['I(1e-10+z)',               'z',    "column 'z' (in I(1e-10+z))"],
+	['I(dose*1z)',               '1z',   "column '1z' (in I(dose*1z))"],
+	['I(dose*e)',                'e',    "column 'e' (in I(dose*e))"],
+	['I(dose+log)',              'log',  "column 'log' (in I(dose+log))"],
+	['supp:Intercept',           'Intercept', "column 'Intercept' (in interaction)"],
+) {
+	my ($f, $col, $want) = @$c;
+	my %w = %$d;
+	$w{$_} ||= $d->{z} for $col;
+	my $m = lm(formula => "len ~ $f", data => \%w);
+	my @r = map { +{ %$_, $col => $_->{$col} || $_->{z} } } @new;
+	my $p = predict($m, \@r);
+	is(scalar(grep { $_ == $_ } values %$p), 4, "$f: four predictions");
+	delete $r[1]{$col};
+	my $e = died(sub { predict($m, \@r) });
+	is(index($e, "predict: newdata is missing $want in row '2'; a missing value is given as undef at "), 0, "$f without $col in row 2") or diag($e);
+	delete $_->{$col} for @r;
+	$e = died(sub { predict($m, \@r) });
+	is(index($e, "predict: newdata is missing $want at "), 0, "$f without $col") or diag($e);
+	# a function's name is not a column's, nor a number
+	$e = died(sub { predict($m, [{}]) });
+	unlike($e, qr/column '(?:I|log|[\d.]+(?:[eE][-+]?\d+)?)' (?!\(in I\(dose\+log)/, "$f: no call and no number is taken for a column");
+}
+{
+	# an offset given by name, and a column whose name has an operator in it
+	my %w = (%$d, 'a-b' => $d->{z});
+	for my $c (['z', "'z' (in the offset)"], ['log(z)', "'z' (in log(z))"], ['a-b', "'a-b' (in the offset)"]) {
+		my $m = glm(formula => 'n ~ dose', data => \%w, family => 'poisson', offset => $c->[0]);
+		my $e = died(sub { predict($m, { dose => [1, 2] }) });
+		is(index($e, "predict: newdata is missing column $c->[1] at "), 0, "offset => '$c->[0]'") or diag($e);
+		my $p = predict($m, [map { +{ dose => $_->{dose}, 'a-b' => $_->{z}, z => $_->{z} } } @new]);
+		is(scalar(grep { $_ == $_ } values %$p), 4, "offset => '$c->[0]': four predictions");
+	}
+	# used twice: the message has one of the two, by the hash order of the terms
+	like(died(sub { predict(lm(formula => 'len ~ dose + I(dose^2)', data => $d), [{ dose => 1 }, {}]) }),
+		qr/^predict: newdata is missing column 'dose'(?: \(in I\(dose\^2\)\))? in row '2';/, 'a column of two terms');
+	# an aliased term is left out of the prediction, and needs no column
+	my $m = lm(formula => 'len ~ dose + I(z2*2)', data => { %$d, z2 => $d->{dose} });
+	my $p = predict($m, [map { +{ dose => $_->{dose} } } @new]);
+	near([@{$p}{1 .. 4}], $E{dose}{all}, 'an aliased I(z2*2), and no z2');
+	is(predict({ coefficients => { Intercept => 1, 'a-b:z' => 2 } }, { 'a-b' => 3, z => 5 })->{1}, 31, 'a product of a-b and z');
+	# a model made by hand, with a term that cannot be read: NaN, as before
+	for my $t ('foo(z)', 'I(z>1)', 'I(z') {
+		my $q = predict({ coefficients => { Intercept => 1, $t => 1 } }, { z => [1] });
+		ok($q->{1} != $q->{1}, "$t cannot be read");
 	}
 }
 
@@ -275,6 +491,9 @@ for my $f (sort keys %E) {
 	near([predict($m, { $r => { $c => 0.75 } })->{$r}], [$E{dose}{all}[0]], 'a column and a row named in characters');
 	my $e = died(sub { predict($m, { $r => {}, a => { $c => 1 } }) });
 	ok(index($e, "missing column '$c' in row '$r';") > 0, 'the message has the names in characters') or diag(explain($e));
+	$m = lm(formula => "len ~ log($bytes)", data => { len => \@len, $c => $d->{dose} });
+	$e = died(sub { predict($m, { $r => {}, a => { $c => 1 } }) });
+	ok(index($e, "missing column '$c' (in log($c)) in row '$r';") > 0, 'and so has one about a call') or diag(explain($e));
 }
 
 {
@@ -288,6 +507,12 @@ for my $f (sort keys %E) {
 			$c->() for 1 .. 2; # warm perl's own caches
 			&no_leaks_ok($c, 'no leak: a row without ' . $col . (ref $n eq 'HASH' ? ', HoH' : ', AoH'));
 		}
+	}
+	$m = lm(formula => 'len ~ supp:log(dose) + I(1e-1*z) + dose:z + offset(z/2)', data => $d);
+	for my $n (\@new, [@new, { supp => 'VC', dose => 1 }]) {
+		my $c = sub { eval { predict($m, $n) } };
+		$c->() for 1 .. 2; # warm perl's own caches
+		&no_leaks_ok($c, 'no leak: calls, products and an offset, ' . @$n . ' rows');
 	}
 }
 diag(sprintf 'worst relative error vs R: %.2g', $worst) if $ENV{AUTHOR_TESTING};

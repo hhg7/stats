@@ -5128,6 +5128,14 @@ every non-empty subset of the three (`a`, `b`, `c`, `a:b`, `a:c`, `b:c`,
 `a:b:c`), ordered by degree as R's `terms()` orders them. Writing `a:b` directly
 gives just that one product.
 
+A term that is the response itself is dropped with a warning, as in R, so
+`y ~ y + x` fits `y ~ x`. The same expression counts too: `log(y) ~ log(y) + x`
+fits `log(y) ~ x`. An interaction that the response is in stays, and so does any
+other expression in it, such as `I(y^2)`. Every function that takes a formula
+follows this rule, except where R does not: `coxph` keeps a time that is also a
+predictor, and the response may be an instrument in `ivreg`, a regressor in
+`hurdle`'s zero part, or a random slope in `lmer` and `glmer`.
+
 Either side of an interaction may be a string (categorical) column, in which
 case it expands to indicator columns the same way a main effect does:
 `len ~ dose * supp` yields `dose`, `suppVC` and `dose:suppVC`.
@@ -5159,7 +5167,8 @@ equations, so it loses digits only in proportion to the condition number of X,
 not to its square. A step of iterative refinement follows, and is kept only when
 it does not lengthen the residual. A column of any magnitude can be fitted: one
 whose squares would overflow or underflow is scaled by a power of two first, and
-its coefficient is scaled back. Columns are tested left to right, and one is aliased —
+its coefficient is scaled back. `glm`, `svyglm`, `ivreg`, `zerotrunc`, `hurdle`,
+`coxph`, `lmer` and `glmer` do the same. Columns are tested left to right, and one is aliased —
 reported as `NaN`, R's `NA` — when what the columns before it leave of it has a
 norm below 1e-7 of its own: `lm.fit()`'s `tol`. `glm` uses the same fit on each
 iteration's weighted least squares, with `glm.fit()`'s tolerance,
@@ -5331,7 +5340,12 @@ The result holds `coefficients`, `summary` (per term `Estimate`,
 sd), `theta` (`lme4`'s relative covariance factor, `getME(fit, "theta")`),
 `REML` or `deviance` (the criterion minimised), `loglik`, `AIC`, `BIC`,
 `nobs`, `reml`, `converged` and `singular` (a variance component on its
-boundary, `lme4`'s "singular fit"). `varcor` is `VarCorr()`: one entry per
+boundary, `lme4`'s "singular fit": a diagonal entry of `theta` below 1e-4).
+A random-effects column whose largest value is 16 or more, or below 1/32, is
+divided by a power of two for the fit, and so for that test. The units of such
+a column therefore change neither the fit nor `singular`; `lme4` stops short of
+the optimum when they are large, and calls the fit singular when `theta` is
+small in them. `varcor` is `VarCorr()`: one entry per
 random-effects term, in formula order, each with `group`, `levels`, `names`,
 `sd` by name and the correlation matrix `corr`.
 
@@ -6356,17 +6370,16 @@ or `I()` transforms.
 
 - A prediction comes back as **NaN** when a term can't be evaluated in its row: a
   value is `undef`, or makes the term undefined.
-- Every row of an AoH or a HoH must have a key for each factor and each numeric
-  column that is a term by itself or is crossed with a factor. `predict` dies
+- Every row of an AoH or a HoH must have a key for each column the model uses,
+  including one inside a call such as `I(x^2)` or in an offset. `predict` dies
   naming the column and the row when a key is absent, whichever row it is; give a
-  missing value as `undef`. A column used only inside a call such as `I(x^2)`, in
-  a product of numeric columns such as `x:z`, or in an offset is not checked, and
-  its absence gives NaN.
+  missing value as `undef`. A term whose coefficient is NaN (aliased) needs no
+  column.
 - The columns of a HoA must all have the same length, the ones the model does not
   use included, as for `lm`. The row-name column may be shorter, and the rows
   past its end are numbered. A hash with any array in it is a HoA, and its
-  entries that are not arrays are ignored; `predict` dies if one is a column it
-  looks for.
+  entries that are not arrays are ignored; `predict` dies if the model uses one
+  as a column.
 - **Factors are a limitation.** The fitted object stores only the dummy term
   *names* (e.g. `genderM`), not the underlying factor levels, so `predict`
   cannot re-expand a raw categorical column in new data. Either pass pre-expanded
