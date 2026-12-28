@@ -273,6 +273,11 @@ away from zero. Only perl's own `%.0f` rounds the same everywhere.
   it; its unbounded `sprintf` forms must forward to the real `vsprintf`,
   not to `vsnprintf` with a huge size, or glibc corrupts perl's output.
 
+- A test never prints a value of 2\*\*64 or more with `%.0f`. perl formats only
+  smaller ones itself and hands the rest to the C library, and the MSVCRT
+  stops at 17 digits: 2\*\*64 came out as 18446744073709552000 on Strawberry
+  5.24 and failed 0.3509's `t/min.max.exact_int.t` 5. Compare the value as a
+  number instead.
 - A test compares formatted output with the same formatter at the same
   precision (`sprintf('%.4g', $x)`), never with perl's stringification
   (`"" . $x`). Before 5.22 perl leaves the spelling of inf and nan to the C
@@ -334,6 +339,13 @@ show it).
   checks it at load time with volatile operands, as `nv_fma_probe()` does in
   `BOOT`, and keeps a software fallback (`nv_two_prod()`). To test the
   fallback, redefine the function badly in a scratch build and run the suite.
+- **aarch64 compilers fuse `a * b + c` by default**, so a result that is only
+  rounding error differs there. No perl in the matrix does this. Before a
+  release, build a scratch copy on an x86-64 CPU with FMA, configured with
+  `perl Makefile.PL OPTIMIZE="-O2 -mfma -ffp-contract=fast"`, and run the
+  whole suite on it.
+  0.3509 failed `t/lm.fixes.R.t` 8 on all five of its aarch64 FAILs, and this
+  build fails that subtest and no other.
 - Classify floats only with `nv_isnan`/`nv_isinf`/`nv_isfinite`. Not the bare
   C99 macros (where not type-generic, `isfinite()` takes a `double` and calls
   a large finite `NV` infinite), and not `Perl_isnan`/`Perl_isinf`/
@@ -451,3 +463,5 @@ leaks one SV (`PV "Regexp"`) per `qr//` evaluated; 5.10.1 fixed it. 0.315
 failed `t/cfilter.t` and `t/filter_match.t` there. Compile the pattern into a
 lexical *before* the `no_leaks_ok` block, pass that in, and say why in a
 comment; `cfilter` and `col()->match` take a precompiled `qr//` unchanged.
+
+# mutation analyses should be run on trillian to ease computational burden on this computer

@@ -1,5 +1,108 @@
 Revision history for Stats-LikeR
 
+0.3510 2026-12-27 CST
+
+ [read_table(): quotes, comments, names and separators]
+
+ A second mutation analysis (7,873 mutants), fuzzing, and comparisons with
+ R 4.6.2, pandas 3.0.4, openpyxl and LibreOffice found these.
+ t/read_table.second_audit.R.pandas.t is new.
+
+ - An uncompressed file named x.tsv.gz was split on commas, and one named
+   x.vcf.gz was not read as a VCF, though the documentation says the name
+   picks the separator.
+ - A '"' in a comment, or in a row that skiprows leaves out, was counted
+   when read_table looked for the file's line ends. A file with CR line
+   ends then came back as garbage or an empty table, and so could one with
+   LF line ends and a CR in a quoted cell, all without a warning.
+ - A header written "# id,val" was found only on the first line of the
+   file. Under another comment or a blank line it was lost, and the first
+   data row became the header; and a first comment as wide as the data
+   was taken for the header instead. The last comment line that fits is now
+   the header, as the documentation says.
+ - A second quoted part of a field was not read as quoted: "q"x"y,z" was
+   cut at its comma. It is now the field qxy,z, as in R.
+ - A file that ends inside a quoted field of a row skiprows leaves out is
+   now warned about. The table came back empty without a word.
+ - A sep or comment holding a NUL was cut short at the NUL.
+ - A workbook with two or more blank rows under its header died with
+   auto_row_names and output_type => 'hoh'. 0.3507 fixed this for one row.
+ - A name past ASCII given in col_names or auto_row_names was no column to
+   row_names, filter or colClasses.
+ - A comment marker past ASCII, given as characters, did not match a
+   commented-out header.
+ - A blank line in a file with CR CR LF line ends was read as a row of one
+   empty field, and "#" alone on a line was no comment.
+ - sep => undef and output_type => "aoa\n" died with perl's own
+   "uninitialized" error. Both are now refused with the usage message.
+
+ [write_table(): corrupt files, tied data, LaTeX cells and names]
+
+ A second mutation analysis (3,151 C and 160 Perl mutants), fuzzing under
+ AddressSanitizer, and comparisons with pandas 3.0.4, Python's csv, openpyxl
+ and pdfTeX found these. t/write_table.second_audit.R.python.t is new.
+
+ - A script that says use open qw(:std :encoding(UTF-8)) got an .xlsx that
+   nothing could open, and no error: the pragma's layers were put on
+   write_table's own file. Other encodings changed .csv and .tex files too.
+ - With $\ set, as perl -l sets it, every .gz and .bz2 file was corrupt,
+   again without an error.
+ - Under use locale with a decimal comma, 1.5 was written "1,5", and as
+   text in an .xlsx. Before perl 5.20 setting LC_NUMERIC was enough.
+   Numbers now always have a point, as pandas writes them.
+ - perl crashed when a tied value's FETCH changed the data while
+   write_table looked for a workbook. A tied FETCH that changed the variable
+   passed as sep or tex_col_align had it read from freed memory.
+ - Before perl 5.18 a tied cell whose FETCH emptied its own row was written
+   empty. Its value is now written on every perl.
+ - A table with no rows wrote its label column twice when row_names was also
+   in col_names.
+ - tex_format rounded row labels: the taxids 10090 and 10091 were both
+   1.009e+04. Labels are now written as they are.
+ - With tex_bold_1st_col => 0, a first cell such as "[0.1, 0.5]" stopped
+   LaTeX, and one that starts with "*" lost it. {} now stands before it.
+ - A blank line in a bold LaTeX cell or a header stopped LaTeX. It is now a
+   single line break.
+ - sep => "\xa7" was written as the byte A7 in a file that is otherwise
+   UTF-8. It is now written as UTF-8, and read_table() takes the same sep
+   to mean the UTF-8 character in a UTF-8 file. A Latin-1 file is still
+   cut at the byte.
+ - A sheet name, a workbook's key or an xlsx_comment given as UTF-8 bytes
+   was garbled, where a cell was not.
+ - With a sep that starts with "#", read_table() skipped a row whose first
+   field is empty as a comment. The empty field is now quoted.
+ - The check that row_names is not also a column missed a tied col_names.
+ - An object that stringifies to a path (File::Temp, Path::Tiny) is accepted
+   as the second argument, and not only as file => $object.
+ - The documentation said that a write which fails leaves a truncated file.
+   It has left none since the file is written under a temporary name.
+
+ [glm(): a warning for a fit worse than the null model]
+
+ - glm() now warns when the deviance is larger than the null deviance. It
+   happens when a column that is all but collinear is kept, as R's
+   tolerance keeps it, and when the iterations stop early. The numbers
+   returned have not changed. R does not warn. New test:
+   t/glm.null_deviance.R.t.
+
+ [tests: the 7 FAILs of 0.3509 on CPAN Testers]
+
+ The tests were at fault in all seven; what the functions return has not
+ changed.
+
+ - t/lm.fixes.R.t 8 (five reports, aarch64 Linux) took the null deviance as
+   an upper bound on glm()'s. On a design with exactly collinear columns
+   near 2.46e6, glm.fit()'s tolerance of 1e-11 keeps a column of rounding
+   noise, in R as here, and the deviance can then be anything of that
+   size: R's own passes the null deviance on 38 of 200 such designs. The
+   test now allows for the rounding of a fit with coefficients that large.
+   aarch64 showed it because compilers there fuse a * b + c.
+ - t/min.max.exact_int.t 5 (Strawberry Perl 5.24) printed 2**64 with
+   '%.0f', which the MSVCRT cuts to 17 digits. max() was right.
+ - t/view.edges.t (Haiku) let perl close a pseudo-terminal at the end of
+   its scope, where a failed close is a warning, and warnings are fatal
+   there. The test now closes it itself.
+
 0.3509 2026-12-26 CST
 
  [fisher_test(): r x c p-values no longer depend on the C library's lgamma()]

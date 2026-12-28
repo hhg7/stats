@@ -3,7 +3,7 @@
 require 5.010001;
 use strict;
 package Stats::LikeR;
-our $VERSION = '0.3509';	# quoted: a bare version ending in 0, such as 0.320, is the number 0.32, which the dist would be named
+our $VERSION = '0.3510';	# quoted: a bare version ending in 0, such as 0.320, is the number 0.32, which the dist would be named
 require XSLoader;
 use warnings FATAL => 'all';
 use Exporter 'import';
@@ -3532,46 +3532,103 @@ sub _sniff_compression {
 # cell, not a line end: up to 0.33 any LF counted, so a CR file with one quoted
 # cell holding an LF was split on LF, and 'a,b\r1,"x\ny"\r2,z\r' came back as
 # the one row a, b1, "x\ny2", z where R 4.6.1's read.csv() and pandas 3.0.4's
-# read_csv() both read a, b over (1, "x\ny") and (2, z). Quotes are counted
-# as _parse_csv_file() counts them -- every '"' opens or closes one, a doubled
-# '""' doing both -- unless $quote is false (quote => ''). A CR that ends the
-# block may be the first half of a CRLF, so the block is extended past it. 64
-# KB is one read; reading stops at 1 MB, which bounds the cost for a file with
-# no line end in its first megabyte, and reads that one as LF, as it was read
-# before.
+# read_csv() both read a, b over (1, "x\ny") and (2, z). So the scan has to
+# tell quotes that quote from quotes that do not, as _parse_csv_file() does:
+#   - in a row that is read, every '"' opens or closes a field, a doubled '""'
+#     doing both, unless $how->{quote} is false (quote => '');
+#   - in a comment line, and in a line before the header that starts with the
+#     comment marker, a '"' is text;
+#   - in a row skiprows leaves out, only a '"' at the start of a field opens
+#     one: _skip_line_open() in LikeR.xs answers for the parser.
+# Up to 0.3509 every '"' counted, and one in a comment or a title row above the
+# table made a CR file read as LF, or an LF file with a CR in a later cell read
+# as CR: garbage, or an empty table, without a word.
+#
+# $how: quote, comment (the marker, '' = none), bare (header => 0: any line that
+# starts with the marker is a comment), skip (undef, a count, an ascending ARRAY
+# of row indices or a CODE reference), sep, sep_re and sep_ws, as read_table
+# hands them to the parser. A skip sub is asked only if a '"' turns up, and then
+# once for each row down to that one, in order.
+#
+# A CR that ends the block may be the first half of a CRLF, so the block is
+# extended past it. 64 KB is one read; reading stops at 1 MB, which bounds the
+# cost for a file with no line end in its first megabyte, and reads that one as
+# LF, as it was read before.
 sub _eol_is_cr {
-	my ($file, $codec, $quote) = @_;
+	my ($file, $codec, $how) = @_;
+	my ($skip, $mark) = ($how->{skip}, $how->{comment});
+	my %left_out = ref $skip eq 'ARRAY' ? map { $_ => 1 } @$skip : ();
+	my @out;	# per row asked about so far: does skiprows leave it out?
+	my $is_out = sub {
+		my ($row) = @_;
+		return 0 unless defined $skip;
+		while (@out <= $row) {
+			my $i = @out;
+			push @out, ref $skip eq 'ARRAY' ? $left_out{$i}
+			         : ref $skip            ? $skip->($i)
+			         :                        $i < $skip;
+		}
+		return $out[$row];
+	};
 	# not on a compressed handle: it is opened :raw already, and a bare binmode
 	# is :raw, which can pop the via layer that is doing the decompressing
 	my $fh = $codec ? _open_decompressed($file, $codec) : _open_read($file);
 	binmode $fh unless $codec;
-	my $buf = '';
-	my $eof = 0;
-	my $in_q = 0;	# the scan is inside a quoted field
-	my $cr = 0;	# a CR outside quotes has been seen
-	my $lf = 0;	# an LF outside quotes has been seen
-	my $class = $quote ? qr/["\r\n]/ : qr/[\r\n]/;
-	pos($buf) = 0;
-	while (length $buf < 1 << 20) {
-		my $at = pos($buf) // 0;	# where the scan resumes in the grown block
+	my $buf = '';	# what is read and not yet scanned: it starts at a line's start
+	my ($read, $eof) = (0, 0);
+	my $cr   = 0;	# a CR outside quotes has ended a line
+	my $lf   = 0;	# an LF outside quotes has
+	my $row  = 0;	# the index of the next row
+	my $open = '';	# the quoted field the line starts in: '' = none, 'row' = in a row that is read, 'out' = in one left out
+	my @plain;	# rows that do not start with the marker, seen since $lead was last worked out
+	my $lead = 1;	# every row read so far starts with the marker: no header yet
+	BLOCK: while (!$eof && $read < 1 << 20) {
 		my $got = read $fh, $buf, 1 << 16, length $buf;
-		if (!$got) { $eof = 1; last }
-		pos($buf) = $at;
-		while ($buf =~ /$class/g) {
-			my $c = substr($buf, pos($buf) - 1, 1);
-			if ($c eq '"')   { $in_q = !$in_q }
-			elsif ($in_q)    { next }
-			elsif ($c eq "\n") { $lf = 1; last }
-			else             { $cr = 1 }
+		if ($got) { $read += $got } else { $eof = 1 }
+		my $from = 0;	# where the line being scanned starts
+		pos($buf) = 0;
+		while ($buf =~ /[\r\n]/g) {
+			my $end   = pos($buf) - 1;
+			my $is_lf = substr($buf, $end, 1) eq "\n";
+			if (!$is_lf) {
+				last if $end + 1 == length $buf && !$eof;	# half a CRLF, perhaps
+				if (substr($buf, $end + 1, 1) eq "\n") {
+					$is_lf = 1;
+					pos($buf) = $end + 2;
+				}
+			}
+			my $next = pos $buf;
+			my $line = substr($buf, $from, $end - $from);
+			my $ix = $row;	# the index of the row this line starts, when $open is ''
+			$row++ unless $open;
+			$line =~ s/\A\xEF\xBB\xBF// if $from == 0 && $ix == 0;
+			$from = $next;
+			my $quotes = $how->{quote} ? $line =~ tr/"// : 0;
+			if ($open eq 'row') {
+				$open = '' if $quotes % 2;
+			} elsif ($open || ($quotes && $is_out->($ix))) {
+				$open = _skip_line_open($line, $open ? 1 : 0, $how->{sep}, $how->{sep_re},
+					$how->{sep_ws}) ? 'out' : '';
+			} else {
+				my $marked = length $mark && index($line, $mark) == 0;
+				if ($quotes % 2) {
+					$lead &&= !grep { !$is_out->($_) } @plain;
+					@plain = ();
+					$open  = 'row'
+						unless $marked && ($lead || $how->{bare}
+							|| substr($line, length $mark) =~ /\A[ \t]/);
+				}
+				push @plain, $ix if $lead && !$marked && $line =~ /[^ \t]/;
+			}
+			next if $open;
+			if ($is_lf) { $lf = 1; last BLOCK }
+			$cr = 1;
 		}
-		last if $lf;
-		last if $cr && substr($buf, -1) ne "\r";
-		pos($buf) = length $buf;
+		substr($buf, 0, $from) = '';
+		last if $cr && $buf !~ /\r\z/;
 	}
 	_close($fh);
-	return 0 if $lf || !$cr;
-	return 1 if $eof || substr($buf, -1) ne "\r";
-	return 0;	# 1 MB ending in a CR whose partner was not read: as before
+	return $cr && !$lf ? 1 : 0;
 }
 
 # An input handle on the decompressed text of $file, streamed through the
@@ -3625,6 +3682,28 @@ sub _as_bytes {
 	$s = "$s";
 	utf8::encode($s);
 	return $s;
+}
+
+# The bytes a literal $sep has in $file. A sep perl holds as characters is
+# encoded, as _as_bytes() says. One it holds as Latin-1 bytes, such as "\xa7", is
+# encoded too when the file is UTF-8: in such a file the byte A7 alone is only
+# ever a piece of some character, and cutting there left "a\xc2" as a field.
+# write_table() writes that sep as UTF-8 (0.3510), so this is also what reads its
+# file back. The file is taken for UTF-8 when its first 64 KB are valid UTF-8
+# and not all ASCII; one in Latin-1 is cut at the byte itself.
+sub _sep_as_in {
+	my ($file, $codec, $sep) = @_;
+	return _as_bytes($sep) if utf8::is_utf8($sep) || $sep !~ /[\x80-\xff]/;
+	return $sep if utf8::decode(my $as_is = $sep);	# UTF-8 bytes already
+	my $fh = $codec ? _open_decompressed($file, $codec) : _open_read($file);
+	binmode $fh unless $codec;	# as in _eol_is_cr()
+	read $fh, my $head, 1 << 16;
+	close $fh;
+	$head = '' unless defined $head;
+	$head =~ s/[\xc0-\xff][\x80-\xbf]*\z//;	# the last character, which the 64 KB may cut short
+	return $sep unless $head =~ /[\x80-\xff]/ && utf8::decode($head);
+	utf8::upgrade($sep);
+	return _as_bytes($sep);
 }
 
 # warn() of a message that may hold characters past Latin-1, as read_table's
@@ -3688,15 +3767,12 @@ sub read_table {
 	die "read_table: \"$file\" is $codec-compressed, which read_table cannot "
 	  . "decompress; decompress it first, or recompress it with gzip or bzip2\n"
 		if $codec =~ /\A(?:xz|lzma|zstd|lzop)\z/;
-	# quote => '' makes '"' text, so it opens no quoted field for the line-end
-	# scan either; the value itself is checked further down
-	my $cr_eol  = $is_book ? 0  : _eol_is_cr($file, $codec,
-		!(defined $input_args{quote} && !ref $input_args{quote} && $input_args{quote} eq ''));	# lines end in a bare CR
-	my $eol     = $cr_eol ? "\r" : "\n";
 	# The extension only picks the default sep, and a compressed file's is
-	# that of the text inside it: x.tsv.gz is tab-separated.
-	(my $sep_name = $file) =~ s/\.(?:gz|bgz|bz2)\z//i if $codec;
-	$sep_name = $file unless $codec;
+	# that of the text inside it: x.tsv.gz is tab-separated. So is one that
+	# something has already decompressed and left its name, as a browser may;
+	# up to 0.3509 such a file was split on commas, and an x.vcf.gz of plain
+	# text was not read as a VCF.
+	(my $sep_name = $file) =~ s/\.(?:gz|bgz|bz2)\z//i;
 	# A VCF (VCF 4.2/4.3 spec, section 1: "##" meta-information lines, then
 	# one "#CHROM POS ID REF ALT QUAL FILTER INFO [FORMAT sample...]" header
 	# line, then tab-separated data) is read with its own defaults: sep is a
@@ -3777,7 +3853,7 @@ sub read_table {
 	}
 	my $otype = $args{'output_type'} // ($explode ? 'hoh' : 'aoh');
 	_usage_error('read_table', "output_type \"$otype\" isn't allowed (aoa, aoh, hoa, hoh)")
-		unless $otype =~ m/^(?:aoa|aoh|hoa|hoh)$/;
+		unless $otype =~ m/\A(?:aoa|aoh|hoa|hoh)\z/;
 	# Only a hoh is keyed by a column. An aoa is positional, and an aoh or hoa
 	# keeps every column as data, so a row_names column would only be a column
 	# like any other. Up to 0.3213 an aoh or hoa checked the name against the
@@ -3785,13 +3861,15 @@ sub read_table {
 	_usage_error('read_table', "'row_names' has no meaning for output_type \"$otype\"; "
 	  . "the row names column is read as an ordinary column")
 		if $otype ne 'hoh' && defined $args{'row_names'};
-	# compared with the header's bytes, both here and in _vcf_explode()
-	$args{'row_names'} = $as_field->($args{'row_names'}) if defined $args{'row_names'};
 	# 'sheet' picks a worksheet, which only a workbook has; it was ignored on
 	# any other file up to 0.3213, as 'explode' is refused on a non-VCF.
 	_usage_error('read_table', "'sheet' applies only to an .xlsx or an .ods, and \"$file\" "
 	  . "is not named as one")
 		if defined $args{sheet} && !$is_book;
+	# compared with the start of a line as the file holds it
+	$args{comment} = $as_field->($args{comment} // '');
+	_usage_error('read_table', "'sep' must be a string or a qr// regex, not undef")
+		if !defined $args{sep} && !$is_book;
 	# A qr// separator is found by perl's regex engine; any other sep is
 	# a literal string, as it has always been. A regex is not looked at for a
 	# workbook, where a literal sep is not either.
@@ -3800,6 +3878,7 @@ sub read_table {
 		  . ref($args{sep}) . " reference");
 	}
 	my $sep_re = (ref $args{sep} && !$is_book) ? $args{sep} : undef;
+	$args{sep} = _sep_as_in($file, $codec, $args{sep}) unless $is_book || $sep_re;
 	# Refused before the file is read, so that qr/\s*/ fails the same way
 	# whatever the file holds. A pattern that matches nothing but an empty
 	# string -- a bare lookahead, say -- passes this, and is refused where it
@@ -3887,7 +3966,7 @@ sub read_table {
 		# an integer's text as its number, as the file's own columns are.
 		my $all_text = defined $args{colClasses} && !ref $args{colClasses}
 			&& $args{colClasses} eq 'character';
-		return _vcf_explode($raw, $mode{$otype}, $args{'row_names'}, $file,
+		return _vcf_explode($raw, $mode{$otype}, _as_bytes($args{'row_names'}), $file,
 			%na ? \%na : undef, $all_text ? 0 : 1);
 	}
 
@@ -4056,7 +4135,11 @@ sub read_table {
 	# nothing is excluded. @kept_flds: the indices of the other fields
 	my (@data, %data, @header, @uniq_header, @hoa_cols, @field_wins,
 	    %mapped_filters, @sorted_filter_flds, %seen_rownames, @excl, @kept_flds);
-	my ($data_row, $header_seen, $header_done, $provisional_hdr) = (0, 0, 0, 0);
+	my ($data_row, $header_seen, $header_done) = (0, 0, 0);
+	# the lines before the first row that may be a commented-out header, in file
+	# order: the fields of one whose marker hugs its text ("#id,val"), or a
+	# reference to the text of one whose marker does not ("# id,val")
+	my @cand;
 	# hoh: rows whose name an earlier row already had, and the first of them as
 	# [name, data row]. Counted and warned about once, after the parse.
 	my ($n_dup_rn, $first_dup_rn) = (0, undef);
@@ -4161,6 +4244,21 @@ sub read_table {
 		if (@header && $header[0] eq '') {
 			$header[0] = 'row_name';
 		}
+		# A name the caller gives is looked up as the file spells names ($as_field),
+		# but 'col_names' and 'auto_row_names' put names in the header as the
+		# caller spelled them, so those are found by what $as_field makes of
+		# them, and keep their own spelling in the table. Up to 0.3509 a name
+		# past ASCII given in 'col_names' was no column to row_names, filter or
+		# colClasses.
+		my %is_name  = map { $_ => 1 } @header;
+		my %spelling = map { $as_field->($_) => $_ } @header;
+		my $name_of  = sub {	# the header's spelling of a caller's name; undef = no column
+			my ($n) = @_;
+			my $f = $as_field->($n);
+			return $is_name{$f} ? $f : $spelling{$f};
+		};
+		$args{'row_names'} = $name_of->($args{'row_names'}) // $as_field->($args{'row_names'})
+			if defined $args{'row_names'};
 		my %seen_h;
 		@uniq_header = grep { !$seen_h{$_}++ } @header;
 		# 'keep_cols' and 'drop_cols', against the names as they now stand:
@@ -4328,16 +4426,17 @@ sub read_table {
 				if ($k eq '0') {
 					$fld = 0;
 				} else {
-					my $kb = $as_field->($k);
-					my $idx = $last_field{$kb};
+					my $name = $name_of->($k);
+					my $idx  = defined $name ? $last_field{$name} : undef;
 					if (!defined $idx && length( $args{comment} // '' )) {
 						# A commented-out header has its marker (and any
 						# following whitespace) stripped from the first
 						# column, so a key written as it appears in the file
 						# (e.g. "# PDB") won't match the clean name ("PDB").
 						# Normalize the key the same way and retry.
-						(my $nk = $kb) =~ s/^\s*\Q$args{comment}\E\s*//;
-						$idx = $last_field{$nk};
+						(my $nk = $as_field->($k)) =~ s/^\s*\Q$args{comment}\E\s*//;
+						$name = $name_of->($nk);
+						$idx  = $last_field{$name} if defined $name;
 					}
 					if (defined $idx) {
 						$fld = $idx + 1;
@@ -4360,11 +4459,15 @@ sub read_table {
 		if (defined $cls_arg) {
 			my $r = ref $cls_arg;
 			if ($r eq 'HASH') {
-				my %by = map { $as_field->($_) => $cls_of->( $cls_arg->{$_} ) } keys %$cls_arg;
+				my (%by, $absent);
+				for my $k (sort keys %$cls_arg) {
+					my $name = $name_of->($k);
+					if (defined $name) { $by{$name} = $cls_of->( $cls_arg->{$k} ) }
+					else               { $absent = 1 }
+				}
 				@cls = map { $by{$_} // 3 } @header;
-				my %have = map { $_ => 1 } @header;
 				warn "read_table: not all columns named in 'colClasses' exist\n"
-					if grep { !$have{$_} } keys %by;
+					if $absent;
 			} elsif ($r eq 'ARRAY') {
 				die "read_table: 'colClasses' has " . scalar(@$cls_arg) . " entries "
 				  . "for the " . scalar(@header) . " columns of $file\n"
@@ -4415,85 +4518,55 @@ sub read_table {
 		}
 	};
 
-	# _parse_csv_file() treats a line whose comment marker is followed by
-	# whitespace (e.g. "# PDB\tscore") as a comment and drops it, so a header
-	# written that way never reaches the callback and the first data row would
-	# be mistaken for the header. Recover it: read the first physical line, and
-	# if it is marker + whitespace and splits into >=2 fields, hold it as a
-	# CANDIDATE header. It is confirmed (in the callback) only if its field
-	# count matches the first line the parser delivers and that line looks
-	# like data rather than a header (see $is_data below); otherwise it was an
-	# ordinary leading comment and is discarded. A marker hugging its text ("#id,val") is
-	# delivered by the parser and held as a candidate in the same way by the
-	# callback, so it never reaches this branch.
-	if ($want_header && !$is_book && length( $args{comment} // '' )
-			&& length( $args{sep} // '' )) {
-		my $first;
-		if (defined $skip) {
-			# The first row skiprows keeps, which only the parser can find, by
-			# its own reading of rows and quotes: it is asked for that row's
-			# first line (peek) and stops there. A sub is told nothing new
-			# by the parse that follows: it gets the answers the peek got, so
-			# that the caller's sub is asked once per row, as pandas asks it.
-			my $peek_skip = $skip;
-			if (ref $skip ne 'ARRAY' && ref $skip) {
-				my ($user, %told) = ($skip);
-				$peek_skip = sub { $told{ $_[0] } = $user->( $_[0] ) ? 1 : 0 };
-				$skip      = sub { exists $told{ $_[0] } ? delete $told{ $_[0] } : $user->( $_[0] ) };
-			}
-			my $fh = $codec ? _open_decompressed($file, $codec) : undef;
-			$first = _parse_csv_file($file, $sep_re ? '' : $args{sep}, '', undef, undef,
-				$quote, 0, $sep_re, $sep_re && _sep_re_is_ws($sep_re) ? 1 : 0, $fh,
-				$cr_eol, $peek_skip, 1);
-			_close($fh) if $fh;
-		} else {
-			# $/ is the caller's, and under a `local $/;` this read the whole
-			# file; _parse_csv_file() splits on "\n" (or "\r", see _eol_is_cr)
-			# whatever $/ is, and so does this. A UTF-8 byte-order mark is dropped
-			# here as the parser drops it.
-			my $fh = $codec ? _open_decompressed($file, $codec)
-			                : _open_read($file);
-			binmode $fh unless $codec;	# the parser's bytes; see _eol_is_cr for the codec case
-			$first = do { local $/ = $eol; <$fh> };
-			_close($fh);
-			$first =~ s/\A\xEF\xBB\xBF// if defined $first;
+	# How the lines are cut, for the parser and for _eol_is_cr(), which has to
+	# know what a '"' does in each row to tell which line ends are inside one.
+	# A skip sub is asked about a row once, in order, as pandas asks it, though
+	# both of them need the answer: the parse gets those _eol_is_cr() got.
+	my $sep    = $sep_re ? '' : $args{sep};
+	my $sep_ws = $sep_re && _sep_re_is_ws($sep_re) ? 1 : 0;
+	my $cr_eol = 0;	# lines end in a bare CR
+	if (!$is_book) {
+		my $asked = $skip;
+		if (ref $skip && ref $skip ne 'ARRAY') {
+			my ($user, %told) = ($skip);
+			$asked = sub { $told{ $_[0] } = $user->( $_[0] ) ? 1 : 0 };
+			$skip  = sub { exists $told{ $_[0] } ? delete $told{ $_[0] } : $user->( $_[0] ) };
 		}
-		if (defined $first && $first =~ /^\Q$args{comment}\E\s/) {
-			if ($cr_eol) { $first =~ s/\r\z// } else { $first =~ s/\r?\n\z// }
-			# The marker and the blanks after it come off before the cut, so
-			# that neither can become a field: a tab after "#" in a
-			# tab-separated file made an empty first column of "#\tid\tval",
-			# whose three names then failed to match two-field data rows.
-			(my $body = $first) =~ s/^\Q$args{comment}\E\s*//;
-			# The rest is cut by _parse_csv_file() itself, through an in-memory
-			# handle, so it is split by exactly the rules the data will be:
-			# up to 0.3213 a perl split() ignored quoting, and # "x,y",z came
-			# out as three names. Both mismatches promoted the first data row
-			# to the header without a word. Quoting is left off for a comment
-			# with an odd number of '"', which no one-line row of quoted
-			# fields has, so that prose like 5'10" is not taken for a quoted
-			# field running to the end of the file; and a sep regex that
-			# croaks on this line leaves it as no candidate at all, since the
-			# parser drops it as a comment and would never have seen it.
-			my @cols;
-			if (length $body) {
-				my $q = $quote && !(($body =~ tr/"//) % 2);
-				my $rows = eval {
-					open my $mfh, '<', \$body
-						or die "read_table: could not read the commented-out header\n";
-					_parse_csv_file($file, $sep_re ? '' : $args{sep}, '', undef,
-						undef, $q, 0, $sep_re,
-						$sep_re && _sep_re_is_ws($sep_re) ? 1 : 0, $mfh, 0);
-				};
-				@cols = @{ $rows->[0] } if $rows && @$rows;
-			}
-			if (@cols >= 2) {
-				@header          = @cols;
-				$header_seen     = 1;
-				$provisional_hdr = 1;	# confirm against the first data row
-			}
-		}
+		$cr_eol = _eol_is_cr($file, $codec, {
+			quote => $quote, comment => $args{comment}, bare => !$want_header,
+			skip  => $asked, sep => $sep, sep_re => $sep_re, sep_ws => $sep_ws,
+		});
 	}
+
+	# The fields of a commented-out header candidate, or nothing for one that is
+	# not: a "# ..." line of fewer than two fields is prose.
+	#
+	# The marker and the blanks after it come off before the cut, so that
+	# neither can become a field: a tab after "#" in a tab-separated file made
+	# an empty first column of "#\tid\tval", whose three names then failed to
+	# match two-field data rows. The rest is cut by _parse_csv_file() itself,
+	# through an in-memory handle, so it is split by exactly the rules the data
+	# is: up to 0.3213 a perl split() ignored quoting, and # "x,y",z came out as
+	# three names. Both mismatches promoted the first data row to the header
+	# without a word. Quoting is left off for a comment with an odd number of
+	# '"', which no one-line row of quoted fields has, so that prose like 5'10"
+	# is not taken for a quoted field running to the end of the file, as the
+	# parser does for a line whose marker hugs its text; and a sep regex that
+	# croaks on this line leaves it as no candidate at all.
+	my $cand_fields = sub {
+		my ($c) = @_;
+		return $c if ref $c eq 'ARRAY';	# the parser has cut it
+		(my $body = $$c) =~ s/^\Q$args{comment}\E\s*//;
+		return unless length $body;
+		my $q = $quote && !(($body =~ tr/"//) % 2);
+		my $rows = eval {
+			open my $mfh, '<', \$body
+				or die "read_table: could not read the commented-out header\n";
+			_parse_csv_file($file, $sep, '', undef, undef, $q, 0, $sep_re, $sep_ws, $mfh, 0);
+		};
+		return unless $rows && @$rows && @{ $rows->[0] } >= 2;
+		return $rows->[0];
+	};
 
 	# $quote_note is the parser's account of a quoted field that ran this row
 	# across lines (S_quote_note() in LikeR.xs), undef for a one-line row; it
@@ -4503,6 +4576,12 @@ sub read_table {
 	my $on_line = sub {
 		my ($line_ref, $quote_note, $first_quoted) = @_;
 
+		# A comment line before the first row, "# id,val" or "# prose", which
+		# the parser drops, as a reference to its text.
+		if (ref $line_ref eq 'SCALAR') {
+			push @cand, $line_ref;
+			return;
+		}
 		# quote => '' on a file whose first line has every field in '"' keeps
 		# the quote marks in every name or value: R's write.csv() writes
 		# exactly that header, and it is read as intended only with the
@@ -4523,9 +4602,8 @@ sub read_table {
 		}
 		# A line whose marker hugs its text ("#id,val") is not dropped by the
 		# parser, since it may be a commented-out header. It is held as a
-		# CANDIDATE, as the "# id,val" form read above is, and a later one
-		# replaces it, so in a run of them it is the last -- the one next to
-		# the data -- that is tried. Up to 0.3213 the first was taken for the
+		# candidate, as the "# id,val" form above is, until the first line
+		# that is neither. Up to 0.3213 the first was taken for the
 		# header on the spot, so a VCF's 140 "##" meta lines became one
 		# column called "fileformat=VCFv4.2" and the "#CHROM" line an
 		# alignment error. Only while no real header has been taken: after
@@ -4537,20 +4615,53 @@ sub read_table {
 		# character inside quotes as text, and up to 0.3213 "#a",b came back
 		# as a column named a -- or, where the next row was text as well, not
 		# at all, that row being taken for the header in its place.
-		if ((!$header_seen || $provisional_hdr) && !$is_book && !$first_quoted
-				&& length( $args{comment} // '' )
+		if (!$header_seen && !$is_book && !$first_quoted
+				&& length $args{comment}
 				&& @$line_ref && defined $line_ref->[0]
 				&& index($line_ref->[0], $args{comment}) == 0) {
-			@header = @$line_ref;
-			$header[0] =~ s/^\Q$args{comment}\E\s*//;
-			$header_seen     = 1;
-			$provisional_hdr = 1;	# confirm against the first data row
+			my @f = @$line_ref;
+			$f[0] =~ s/^\Q$args{comment}\E\s*//;
+			push @cand, \@f;
 			return;
+		}
+
+		# The first row that is no comment confirms a commented-out header or
+		# is the header itself. The candidates are tried from the last, the one
+		# next to the data; up to 0.3509 the "# id,val" form was looked for on
+		# the file's first line alone, so a comment above it, or a blank line,
+		# lost the header and made the first data row the header. One of
+		# another width than this row is an ordinary comment.
+		if (!$header_seen && @cand) {
+			# The same width is not enough on its own. "# written by foo,
+			# v2" before "id,val" has two fields too, and up to 0.3213 that
+			# comment became the header and "id,val" the first data row,
+			# without a word. A row the same width is taken for data only
+			# when one of its fields is a number or an na_strings token, or
+			# every field is empty, which no header is; otherwise it is the
+			# file's own header, as R and pandas read it, and the comment
+			# is a comment.
+			my $is_data = (!grep { defined && length } @$line_ref)
+				|| grep {
+					defined && length
+					&& (looks_like_number($_) || ($has_na && $na_string{$_}))
+				} @$line_ref;
+			for my $c ($is_data || $want_auto_rn ? reverse @cand : ()) {
+				my $f = $cand_fields->($c) or next;
+				# Under auto_row_names a header one field short of the data is
+				# the shape being looked for, not a mismatch; refusing it here
+				# made the first data row the header (0.320 and before).
+				next unless ($is_data && @$line_ref == @$f)
+					|| ($want_auto_rn && @$line_ref == @$f + 1);
+				@header      = @$f;
+				$header_seen = 1;
+				last;
+			}
+			@cand = ();
 		}
 
 		if (!$header_seen) {
 			# HEADER CAPTURE (copy made only here; runs once). A commented
-			# line never gets here: it was taken as a candidate just above.
+			# line never gets here: it was taken as a candidate above.
 			@header      = @$line_ref;
 			$header_seen = 1;
 			unless ($want_auto_rn) {	# strict: finalize immediately
@@ -4562,46 +4673,8 @@ sub read_table {
 		}
 
 		if (!$header_done) {
-			# Confirm or reject a provisionally-captured commented-out header:
-			# it is a real header only if its field count matches the first
-			# data row. If not, the candidate was an ordinary leading comment;
-			# discard it and treat THIS delivered line as the header instead.
-			if ($provisional_hdr) {
-				$provisional_hdr = 0;
-				# Under auto_row_names a header one field short of the data is
-				# the shape being looked for, not a mismatch; refusing it here
-				# made the first data row the header (0.320 and before).
-				my $one_short = $want_auto_rn && @$line_ref == @header + 1;
-				# The same width is not enough on its own. "# written by foo,
-				# v2" before "id,val" has two fields too, and up to 0.3213 that
-				# comment became the header and "id,val" the first data row,
-				# without a word. A row the same width is taken for data only
-				# when one of its fields is a number or an na_strings token, or
-				# every field is empty, which no header is; otherwise it is the
-				# file's own header, as R and pandas read it, and the comment
-				# is a comment.
-				my $is_data = (!grep { defined && length } @$line_ref)
-					|| grep {
-						defined && length
-						&& (looks_like_number($_) || ($has_na && $na_string{$_}))
-					} @$line_ref;
-				if (!$one_short && (@$line_ref != @header || !$is_data)) {
-					# not commented: a commented line is a candidate above
-					@header = @$line_ref;
-					unless ($want_auto_rn) {
-						$finalize_header->();
-						$header_done = 1;
-						$install_plan->();
-					}
-					return;	# this line WAS the header, not data
-				}
-				# widths match and the row is data: accept the commented
-				# header, and let the auto_row_names / finalize logic below
-				# run on THIS data row.
-			}
-
-# First data row in auto_row_names mode: now the data width is
-# known, so decide whether the file carries an unlabelled leading
+# First data row in auto_row_names mode, or under a commented-out header: now
+# the data width is known, so decide whether the file carries an unlabelled leading
 # row-names column (header exactly one field short).
 			if ($want_auto_rn && @$line_ref == @header + 1) {
 				unshift @header, $auto_rn_name;
@@ -4739,10 +4812,9 @@ sub read_table {
 		}
 	} else {
 		my $fh = $codec ? _open_decompressed($file, $codec) : undef;
-		_parse_csv_file($file, $sep_re ? '' : $args{sep} // '',
-			$args{comment} // '', $on_line, $plan, $quote,
-			$want_header ? 0 : 1, $sep_re,
-			$sep_re && _sep_re_is_ws($sep_re) ? 1 : 0, $fh, $cr_eol, $skip);
+		_parse_csv_file($file, $sep, $args{comment}, $on_line, $plan, $quote,
+			$want_header ? 0 : 1, $sep_re, $sep_ws, $fh, $cr_eol, $skip,
+			$want_header);
 		_close($fh) if $fh;
 	}
 	# A hoh's repeated row names, from this closure and from the fast path
@@ -4761,9 +4833,17 @@ sub read_table {
 		   . "(later values win); the first is '$first_dup_rn->[0]', on data "
 		   . "row $first_dup_rn->[1]\n");
 	}
-	# header-only files never hit a data row. A provisional (commented-out)
-	# header was never confirmed against a data row, but with no data to
-	# contradict it we accept it; either way still validate.
+	# header-only files never hit a data row. The last commented-out header was
+	# never confirmed against a data row, but with no data to contradict it we
+	# accept it; either way still validate.
+	if (!$header_seen) {
+		for my $c (reverse @cand) {
+			my $f = $cand_fields->($c) or next;
+			@header      = @$f;
+			$header_seen = 1;
+			last;
+		}
+	}
 	$finalize_header->() if $header_seen && !$header_done;
 	# A hoa's column arrays are now made when the header is finalized rather
 	# than by the first push into them, so a file with a header and no data
@@ -6756,6 +6836,7 @@ sub WRITE {
 		$! = 0;
 		return -1;
 	}
+	local $\;	# see POPPED
 	return -1 if length $out && !print {$fh} $out;
 	return length $buf;
 }
@@ -6782,6 +6863,11 @@ sub POPPED {
 	# it says so in $error, which the XS also checks: up to 0.3507 the stream
 	# was then left without its end and write_table() returned as if it had
 	# written the file.
+	#
+	# print appends $\ to what it writes. Up to 0.3509 a caller that had set it,
+	# as perl -l does, got a "\n" after every piece of the stream, which no
+	# program could then decompress.
+	local $\;
 	if ($self->FINISH($out)) {
 		print {$fh} $out if length $out;
 	} else {
@@ -12712,6 +12798,14 @@ errors are right as they stand.
 
 
 
+C<glm> warns when the deviance is larger than the null deviance. Such a fit is
+worse than one with no predictors, and its coefficients are not usable. The
+usual cause is a column that is all but collinear with the others, such as an
+interaction with a date near 2.46e6 in a group of two or three rows: C<glm> keeps
+it, as R does, and its coefficient is then rounding error. Center or rescale
+the predictors, or drop a term. The other cause is a fit that stopped before it
+converged. R gives the same kind of fit in both cases, without a warning.
+
 =head2 glmer
 
 Generalized linear mixed models, C<lme4::glmer()> and C<lme4::glmer.nb()>: a
@@ -16955,7 +17049,9 @@ decoded. (A workbook is the exception: an C<.xlsx>'s or C<.ods>'s text comes bac
 as characters, see I<Excel (.xlsx) files> below.) Text you pass in to be compared with a field — a C<sep>, a C<comment> marker, an
 C<na_strings> token, a C<filter> key, C<row_names> or a C<sheet> name — is
 compared as UTF-8 bytes when perl holds it as characters, as it does under
-C<use utf8> or for a string you have decoded. So C<< 'na_strings' =E<gt> '—' >> under
+C<use utf8> or for a string you have decoded. A C<sep> held as Latin-1 bytes,
+such as C<"\xa7">, is encoded too when the start of the file is UTF-8, since that
+byte alone is never a character there. So C<< 'na_strings' =E<gt> '—' >> under
 C<use utf8> matches an em dash in a UTF-8 file. A C<qr//> separator holding such
 characters matches each line as UTF-8 instead, and a line that is not valid
 UTF-8 is then an error rather than misread. Lines always end at a newline whatever C<$/> is
@@ -17066,7 +17162,9 @@ and names the line where the quote opened:
 =over
 
 =item * If the file ends inside a quoted field, C<read_table> warns and keeps what it
-read, as R's C<scan()> does. pandas raises an error here instead.
+read, as R's C<scan()> does. pandas raises an error here instead. It warns as
+well when the quote was opened in a row that C<skiprows> leaves out, which
+then takes the rest of the file with it.
 
 =item * If a C<"> in the middle of a field, such as C<5'10">, opens a quoted field that
 runs past the end of its line, C<read_table> warns, once per file. R reads such
@@ -17082,6 +17180,10 @@ every name.
 
 A quoted cell that starts at the beginning of its field and holds a line break
 is ordinary CSV, and is read without a warning.
+
+A field can hold more than one quoted part, as in R: C<"q"x"y,z"> is the one
+field C<qxy,z>. pandas reads every C<"> after the first closing one as text. Up
+to 0.3509 C<read_table> dropped it, and cut the field at the separator after it.
 
 Formats that never quote, such as NCBI's taxonomy dumps, want both options:
 
@@ -17502,9 +17604,9 @@ A header that is itself commented out is detected and used automatically, so
  3c4d    20
 
 reads as though the header were C<PDB, score> (the comment marker and any
-following whitespace are stripped from the first column). A commented first
-line is only taken as the header when its field count matches the line after
-it, and that line looks like data: a number or an C<na_strings> token in one of
+following whitespace are stripped from the first column). A commented line
+before the first row is only taken as the header when its field count matches
+that row, and the row looks like data: a number or an C<na_strings> token in one of
 its fields, or nothing but empty fields. So
 
  # written by foo, v2
@@ -17517,16 +17619,18 @@ the comment is a comment. The rule cannot tell a commented-out header over rows
 with no numbers in them from a comment, and reads the first of those rows as
 the header.
 
-When several comment lines come before the header, it is the last of them,
-the one next to the data, that is tried as the header, and the rest are
-comments:
+When several comment lines come before the first row, the last of them that
+passes the test above, the one nearest the data, is the header, and the rest
+are comments:
 
- #written by foo
- #id,val
+ # written by foo, v2
+ # id,val
  1,2
 
-reads with the header C<id, val>. If the last one fails the test above, the
-line after the comments is the header, so R's own
+reads with the header C<id, val>, with or without the blank after the C<#>, and
+with or without blank lines between them. (Up to 0.3509 a header written
+C<# id,val> was found only on the first line of the file.) If none of them
+passes, the first row is the header, so R's own
 
  #comment
  #another
@@ -17537,7 +17641,9 @@ reads with the header C<C1, C2, C3>, as C<read.table(header = TRUE)> reads it.
 Only lines before the header are looked at this way: a line starting with the
 comment marker I<after> the header, if the marker hugs its text (C<#3,4>), is a
 data row, while one with a blank after the marker (C<# note>) is a comment
-wherever it is.
+wherever it is. A C<"> in a comment line is text. So is one in a line whose
+marker hugs its text before the header, if the line holds an odd number of
+them.
 
 A marker inside quotes is text, as R's C<read.table> reads it: a header written
 C<"#a",b> has the columns C<#a> and C<b>, and a quoted C<"#x"> or C<"# x"> is a
@@ -20187,7 +20293,7 @@ An array of arrays and a flat hash have no named column to take labels from, so 
 
 A hash of arrays has as many rows as the longest of the arrays it writes; an array that C<col_names> leaves out does not add rows.
 
-An empty C<{}> or C<[]> is a table with no rows, and is written as one: the header C<col_names> and C<row_names> give, if any, and otherwise a single empty record. C<< write_table([], 'out.csv', 'col_names' =E<gt> ['A'], 'row_names' =E<gt> 1) >> writes C<,A>, as pandas writes C<DataFrame({"A": []}).to_csv()>.
+An empty C<{}> or C<[]> is a table with no rows, and is written as one: the header C<col_names> and C<row_names> give, if any, and otherwise a single empty record. C<< write_table([], 'out.csv', 'col_names' =E<gt> ['A'], 'row_names' =E<gt> 1) >> writes C<,A>, as pandas writes C<DataFrame({"A": []}).to_csv()>. A C<row_names> that is also in C<col_names> heads the label column and is not written twice, as for a table that has rows.
 
 Delimited output is UTF-8. A string perl holds as characters is written as the
 UTF-8 of its characters, and one it holds as bytes is written as it stands when
@@ -20197,6 +20303,11 @@ and C<"café">, which are the same string to perl, are both written C<café>. Th
 is the reading the C<.xlsx> and LaTeX writers give text too. Up to 0.3425 a
 string held as bytes was written as those bytes, and C<"caf\xe9"> came out as a
 single byte E9, which Python's C<csv>, pandas and R read as C<caf\x{FFFD}>.
+A C<sep> is read by the same rule, so C<< sep =E<gt> "\xa7" >> writes the UTF-8 of C<§>.
+
+The pragmas and variables of the calling code do not change the file: not the
+layers of C<use open>, not C<use locale> (a number is written with a C<.> in every
+locale, as pandas writes it), and not C<$\> or C<$,>.
 
 A file is written to a temporary file beside it and renamed over the name once the
 table is complete, in every format, so a write that dies partway -- a cell over
@@ -20209,7 +20320,7 @@ is refused before the file is opened wherever the shape says how wide it is.
 
 Every cell of delimited output is written whole, including one holding a NUL byte, and a cell of a tied hash or array (such as C<Tie::IxHash>) is read through its C<FETCH>. A number is formatted the way perl formats it, but in a copy, so writing a table does not add a string buffer to every numeric scalar in it. Nor does finding an AoH's or a HoH's columns leave an iterator on every row hash, as walking them with C<keys> would. A row that is a restricted hash (C<Hash::Util::lock_keys>) may lack some of the columns; those cells are written empty, where they used to die with I<Attempt to access disallowed key>.
 
-A field is quoted when it holds a quote (which is doubled), a line break or the separator, as Python's C<csv.writer> quotes, and in two more places where C<read_table> would otherwise not see the record at all. With a separator of more than one character, a field is also quoted when its end and the separator written after it would spell the separator early -- C<"a:"> before C<::>, which would otherwise be written C<a:::> and read back cut at the first C<::>. A record of a single field that is empty, C<undef> or nothing but spaces and tabs is written quoted, C<""> or C<"  ">, because a blank line is skipped on reading; C<csv.writer> writes C<['']> and C<[None]> the same way. The first field of a record is quoted when it starts with C<#>, C<read_table>'s default comment character.
+A field is quoted when it holds a quote (which is doubled), a line break or the separator, as Python's C<csv.writer> quotes, and in two more places where C<read_table> would otherwise not see the record at all. With a separator of more than one character, a field is also quoted when its end and the separator written after it would spell the separator early -- C<"a:"> before C<::>, which would otherwise be written C<a:::> and read back cut at the first C<::>. A record of a single field that is empty, C<undef> or nothing but spaces and tabs is written quoted, C<""> or C<"  ">, because a blank line is skipped on reading; C<csv.writer> writes C<['']> and C<[None]> the same way. The first field of a record is quoted when it starts with C<#>, C<read_table>'s default comment character, and so is an empty first field when the separator starts with C<#>.
 
 A reference anywhere in the table is an error, in a header cell (C<col_names>, or an AoA's first row) as in a data cell. For an AoA, an C<undef> in C<col_names> is an empty header cell in its place, since an AoA's columns are positional; for every other shape, which looks its columns up by name, it is skipped.
 
@@ -20238,9 +20349,11 @@ bzip2's default levels (6 and 9, as R's C<gzfile> and C<bzfile> use).
 A gzip file's header carries no name or time, so the same table always
 makes the same bytes.
 
-=item * B<A write that fails partway leaves a truncated file>, which
-L<C<read_table>|/"read_table"> refuses, never one that looks whole. A
-compressed write also croaks if the file cannot be finished.
+=item * B<A write that fails partway leaves no new file>, and an existing one as
+it was, like any other write. A name written in place, such as a symlink,
+is left truncated, which L<C<read_table>|/"read_table"> refuses, never as a
+file that looks whole. A compressed write also croaks if the file cannot
+be finished.
 
 =item * B<Only delimited text is compressed.> A name such as C<table.tex.gz> or
 C<book.xlsx.bz2>, or C<tex>/C<xlsx> with a compressed name, is an error.
@@ -20272,12 +20385,12 @@ C<write_table> can write the output file as a LaTeX C<tabular> instead of a deli
  write_table(\@data_aoh, 'table.tex');            # .tex name selects LaTeX
  write_table(\@data_aoh, $tmp_file, 'tex' => 1);  # force LaTeX for any name
 
-The file begins with a C<< %written by E<lt>scriptE<gt> >> provenance comment: the path of the script that wrote the file, made absolute against the working directory (from C<$FindBin::RealBin> and C<$FindBin::RealScript> when C<FindBin> is loaded; C<< E<lt>cwdE<gt>/-e >> under C<perl -e>). Up to 0.3507 it was the working directory joined to the script's base name, which named a file that did not exist when the script was run from another directory. The header row is bold and the table is ruled with C<\hline>. As with every other format, C<row_names> is B<off> unless you ask for it, except for a HoH: pass C<< row_names =E<gt> 1 >> to prepend a label column of 1-based indices. A HoH writes its outer keys as that column by default, and C<< row_names =E<gt> 0 >> drops them. Cell text is LaTeX-escaped: C<#>, C<_>, C<%>, and C<&> are backslash-escaped, C<< E<lt> >> and C<< E<gt> >> become C<\textless{}> and C<\textgreater{}> (in LaTeX's default font encoding a bare C<< E<lt> >> prints as C<¡>; inside C<$...$> the two macros still print, with a LaTeX warning), and a cell consisting solely of C<\includesvg{...svg}> is passed through untouched. The other LaTeX specials — C<\>, C<$>, C<{>, C<}>, C<^> and C<~> — are left alone on purpose, so that a cell can hold LaTeX of its own: inline math such as C<$p^2$>, or a macro such as C<\textit{x}>. A cell that means one of them literally writes it escaped (C<\$>, C<\{>, C<\textasciicircum{}>). A table with no columns at all is an error, since LaTeX rejects one, and it is refused before the file is opened. The C<tex_*> options tune the output:
+The file begins with a C<< %written by E<lt>scriptE<gt> >> provenance comment: the path of the script that wrote the file, made absolute against the working directory (from C<$FindBin::RealBin> and C<$FindBin::RealScript> when C<FindBin> is loaded; C<< E<lt>cwdE<gt>/-e >> under C<perl -e>). Up to 0.3507 it was the working directory joined to the script's base name, which named a file that did not exist when the script was run from another directory. The header row is bold and the table is ruled with C<\hline>. As with every other format, C<row_names> is B<off> unless you ask for it, except for a HoH: pass C<< row_names =E<gt> 1 >> to prepend a label column of 1-based indices. A HoH writes its outer keys as that column by default, and C<< row_names =E<gt> 0 >> drops them. Cell text is LaTeX-escaped: C<#>, C<_>, C<%>, and C<&> are backslash-escaped, C<< E<lt> >> and C<< E<gt> >> become C<\textless{}> and C<\textgreater{}> (in LaTeX's default font encoding a bare C<< E<lt> >> prints as C<¡>; inside C<$...$> the two macros still print, with a LaTeX warning), and a cell consisting solely of C<\includesvg{...svg}> is passed through untouched. The other LaTeX specials — C<\>, C<$>, C<{>, C<}>, C<^> and C<~> — are left alone on purpose, so that a cell can hold LaTeX of its own: inline math such as C<$p^2$>, or a macro such as C<\textit{x}>. A cell that means one of them literally writes it escaped (C<\$>, C<\{>, C<\textasciicircum{}>). A blank line inside a bold cell or a header becomes a single line break, because C<\textbf> cannot hold a paragraph break. With C<< tex_bold_1st_col =E<gt> 0 >>, a row whose first cell starts with C<[> or C<*> gets C<{}> in front of it, because LaTeX would read either as an argument of the C<\\> before it. A table with no columns at all is an error, since LaTeX rejects one, and it is refused before the file is opened. The C<tex_*> options tune the output:
 
  write_table(\@rows, 'table.tex',
      'tex_col_align'    => 'l',                   # 'c' (default), 'l', or 'r'
      'tex_bold_1st_col' => 0,                     # default 1: bold the first column
-     'tex_format'       => 1,                     # %.4g-format numeric cells
+     'tex_format'       => 1,                     # %.4g-format numeric cells, not row labels
      'tex_size'         => '\small',              # size directive after \begin{tabular}
      'tex_comment'      => ['run 3', 'q < 0.05'], # % comment line(s): string or array ref
  );
@@ -20380,7 +20493,7 @@ The worksheet is streamed to the file as the rows are formatted, so writing a
 workbook takes little memory beyond the data itself: a 200000 x 20 array of
 hashes needs 30 MB for a 308 MB workbook, where it used to need 1.1 GB. Like
 delimited output, a write that croaks partway (a nested reference in a late row,
-say) leaves a truncated file behind. A file that cannot seek, such as a pipe,
+say) leaves no new file, and an existing one as it was. A file that cannot seek, such as a pipe,
 still works; its worksheet is gathered in memory first. A workbook larger than
 4 GB, the most a ZIP archive holds without ZIP64, is refused.
 
@@ -20393,7 +20506,8 @@ C<docProps/core.xml>). Lines naming the login name (C<user:>), the host name
 follow it, and a C<xlsx_comment> string (or array ref of strings) is appended
 after those. A user or host name that cannot be found is left out. The login
 name is also the workbook's B<Author> and B<Last modified by> (C<dc:creator>
-and C<cp:lastModifiedBy>), which are C<Stats::LikeR> when there is none. C<xlsx_sheet> sets the worksheet name (default C<Sheet1>). As
+and C<cp:lastModifiedBy>), which are C<Stats::LikeR> when there is none. C<xlsx_sheet> sets the worksheet name (default C<Sheet1>).
+A sheet name or comment held as bytes is read as a cell is: as UTF-8 when it is valid UTF-8, and as Latin-1 when not. As
 in C<Excel::Writer::XLSX> and XlsxWriter, a name that is empty, holds any of
 C<\ * ? : / [ ]>, or starts or ends with an apostrophe is an error, and so is
 one holding a character XML cannot hold. As in openpyxl, a name longer than 31
@@ -20478,7 +20592,7 @@ C<read_table>.
   <td><code>file</code> (2nd positional, or <code>file =&gt;</code>)</td>
   <td><i>required</i></td>
   <td>both</td>
-  <td>output path; written as a delimited table, or as LaTeX when <code>tex</code> is on</td>
+  <td>output path, or an object that stringifies to one (a <code>File::Temp</code>, a <code>Path::Tiny</code>); written as a delimited table, or as LaTeX when <code>tex</code> is on</td>
 </tr>
 <tr>
   <td><code>sep</code> / <code>delim</code></td>
@@ -20526,7 +20640,7 @@ C<read_table>.
   <td><code>tex_format</code></td>
   <td><code>0</code> (off)</td>
   <td>LaTeX</td>
-  <td>render numeric cells with <code>%.4g</code></td>
+  <td>render numeric cells with <code>%.4g</code>; a row label (<code>row_names</code>, or a HoH's keys) is written as it is</td>
 </tr>
 <tr>
   <td><code>tex_size</code></td>

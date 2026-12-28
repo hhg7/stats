@@ -3989,6 +3989,14 @@ errors are right as they stand.
 | `twologlik` | `Double` | `negbin` only: twice the log-likelihood, as `MASS::glm.nb`. | `-240.6` |
 | `SE_theta` | `Double` | `negbin` with `theta` estimated: its standard error. | `0.41` |
 
+`glm` warns when the deviance is larger than the null deviance. Such a fit is
+worse than one with no predictors, and its coefficients are not usable. The
+usual cause is a column that is all but collinear with the others, such as an
+interaction with a date near 2.46e6 in a group of two or three rows: `glm` keeps
+it, as R does, and its coefficient is then rounding error. Center or rescale
+the predictors, or drop a term. The other cause is a fit that stopped before it
+converged. R gives the same kind of fit in both cases, without a warning.
+
 ## glmer
 
 Generalized linear mixed models, `lme4::glmer()` and `lme4::glmer.nb()`: a
@@ -6857,7 +6865,9 @@ decoded. (A workbook is the exception: an `.xlsx`'s or `.ods`'s text comes back
 as characters, see *Excel (.xlsx) files* below.) Text you pass in to be compared with a field — a `sep`, a `comment` marker, an
 `na_strings` token, a `filter` key, `row_names` or a `sheet` name — is
 compared as UTF-8 bytes when perl holds it as characters, as it does under
-`use utf8` or for a string you have decoded. So `'na_strings' => '—'` under
+`use utf8` or for a string you have decoded. A `sep` held as Latin-1 bytes,
+such as `"\xa7"`, is encoded too when the start of the file is UTF-8, since that
+byte alone is never a character there. So `'na_strings' => '—'` under
 `use utf8` matches an em dash in a UTF-8 file. A `qr//` separator holding such
 characters matches each line as UTF-8 instead, and a line that is not valid
 UTF-8 is then an error rather than misread. Lines always end at a newline whatever `$/` is
@@ -6951,7 +6961,9 @@ and neither can R or pandas. It does say when the file looks like it has one,
 and names the line where the quote opened:
 
 - If the file ends inside a quoted field, `read_table` warns and keeps what it
-  read, as R's `scan()` does. pandas raises an error here instead.
+  read, as R's `scan()` does. pandas raises an error here instead. It warns as
+  well when the quote was opened in a row that `skiprows` leaves out, which
+  then takes the rest of the file with it.
 - If a `"` in the middle of a field, such as `5'10"`, opens a quoted field that
   runs past the end of its line, `read_table` warns, once per file. R reads such
   a field the same way; pandas keeps a `"` in the middle of a field as text.
@@ -6962,6 +6974,10 @@ and names the line where the quote opened:
 
 A quoted cell that starts at the beginning of its field and holds a line break
 is ordinary CSV, and is read without a warning.
+
+A field can hold more than one quoted part, as in R: `"q"x"y,z"` is the one
+field `qxy,z`. pandas reads every `"` after the first closing one as text. Up
+to 0.3509 `read_table` dropped it, and cut the field at the separator after it.
 
 Formats that never quote, such as NCBI's taxonomy dumps, want both options:
 
@@ -7275,9 +7291,9 @@ A header that is itself commented out is detected and used automatically, so
     1a2b	10
     3c4d	20
 reads as though the header were `PDB, score` (the comment marker and any
-following whitespace are stripped from the first column). A commented first
-line is only taken as the header when its field count matches the line after
-it, and that line looks like data: a number or an `na_strings` token in one of
+following whitespace are stripped from the first column). A commented line
+before the first row is only taken as the header when its field count matches
+that row, and the row looks like data: a number or an `na_strings` token in one of
 its fields, or nothing but empty fields. So
 
     # written by foo, v2
@@ -7290,16 +7306,18 @@ the comment is a comment. The rule cannot tell a commented-out header over rows
 with no numbers in them from a comment, and reads the first of those rows as
 the header.
 
-When several comment lines come before the header, it is the last of them,
-the one next to the data, that is tried as the header, and the rest are
-comments:
+When several comment lines come before the first row, the last of them that
+passes the test above, the one nearest the data, is the header, and the rest
+are comments:
 
-    #written by foo
-    #id,val
+    # written by foo, v2
+    # id,val
     1,2
 
-reads with the header `id, val`. If the last one fails the test above, the
-line after the comments is the header, so R's own
+reads with the header `id, val`, with or without the blank after the `#`, and
+with or without blank lines between them. (Up to 0.3509 a header written
+`# id,val` was found only on the first line of the file.) If none of them
+passes, the first row is the header, so R's own
 
     #comment
     #another
@@ -7310,7 +7328,9 @@ reads with the header `C1, C2, C3`, as `read.table(header = TRUE)` reads it.
 Only lines before the header are looked at this way: a line starting with the
 comment marker *after* the header, if the marker hugs its text (`#3,4`), is a
 data row, while one with a blank after the marker (`# note`) is a comment
-wherever it is.
+wherever it is. A `"` in a comment line is text. So is one in a line whose
+marker hugs its text before the header, if the line holds an odd number of
+them.
 
 A marker inside quotes is text, as R's `read.table` reads it: a header written
 `"#a",b` has the columns `#a` and `b`, and a quoted `"#x"` or `"# x"` is a
@@ -9136,7 +9156,7 @@ An array of arrays and a flat hash have no named column to take labels from, so 
 
 A hash of arrays has as many rows as the longest of the arrays it writes; an array that `col_names` leaves out does not add rows.
 
-An empty `{}` or `[]` is a table with no rows, and is written as one: the header `col_names` and `row_names` give, if any, and otherwise a single empty record. `write_table([], 'out.csv', 'col_names' => ['A'], 'row_names' => 1)` writes `,A`, as pandas writes `DataFrame({"A": []}).to_csv()`.
+An empty `{}` or `[]` is a table with no rows, and is written as one: the header `col_names` and `row_names` give, if any, and otherwise a single empty record. `write_table([], 'out.csv', 'col_names' => ['A'], 'row_names' => 1)` writes `,A`, as pandas writes `DataFrame({"A": []}).to_csv()`. A `row_names` that is also in `col_names` heads the label column and is not written twice, as for a table that has rows.
 
 Delimited output is UTF-8. A string perl holds as characters is written as the
 UTF-8 of its characters, and one it holds as bytes is written as it stands when
@@ -9146,6 +9166,11 @@ and `"café"`, which are the same string to perl, are both written `café`. This
 is the reading the `.xlsx` and LaTeX writers give text too. Up to 0.3425 a
 string held as bytes was written as those bytes, and `"caf\xe9"` came out as a
 single byte E9, which Python's `csv`, pandas and R read as `caf\x{FFFD}`.
+A `sep` is read by the same rule, so `sep => "\xa7"` writes the UTF-8 of `§`.
+
+The pragmas and variables of the calling code do not change the file: not the
+layers of `use open`, not `use locale` (a number is written with a `.` in every
+locale, as pandas writes it), and not `$\` or `$,`.
 
 A file is written to a temporary file beside it and renamed over the name once the
 table is complete, in every format, so a write that dies partway -- a cell over
@@ -9158,7 +9183,7 @@ is refused before the file is opened wherever the shape says how wide it is.
 
 Every cell of delimited output is written whole, including one holding a NUL byte, and a cell of a tied hash or array (such as `Tie::IxHash`) is read through its `FETCH`. A number is formatted the way perl formats it, but in a copy, so writing a table does not add a string buffer to every numeric scalar in it. Nor does finding an AoH's or a HoH's columns leave an iterator on every row hash, as walking them with `keys` would. A row that is a restricted hash (`Hash::Util::lock_keys`) may lack some of the columns; those cells are written empty, where they used to die with *Attempt to access disallowed key*.
 
-A field is quoted when it holds a quote (which is doubled), a line break or the separator, as Python's `csv.writer` quotes, and in two more places where `read_table` would otherwise not see the record at all. With a separator of more than one character, a field is also quoted when its end and the separator written after it would spell the separator early -- `"a:"` before `::`, which would otherwise be written `a:::` and read back cut at the first `::`. A record of a single field that is empty, `undef` or nothing but spaces and tabs is written quoted, `""` or `"  "`, because a blank line is skipped on reading; `csv.writer` writes `['']` and `[None]` the same way. The first field of a record is quoted when it starts with `#`, `read_table`'s default comment character.
+A field is quoted when it holds a quote (which is doubled), a line break or the separator, as Python's `csv.writer` quotes, and in two more places where `read_table` would otherwise not see the record at all. With a separator of more than one character, a field is also quoted when its end and the separator written after it would spell the separator early -- `"a:"` before `::`, which would otherwise be written `a:::` and read back cut at the first `::`. A record of a single field that is empty, `undef` or nothing but spaces and tabs is written quoted, `""` or `"  "`, because a blank line is skipped on reading; `csv.writer` writes `['']` and `[None]` the same way. The first field of a record is quoted when it starts with `#`, `read_table`'s default comment character, and so is an empty first field when the separator starts with `#`.
 
 A reference anywhere in the table is an error, in a header cell (`col_names`, or an AoA's first row) as in a data cell. For an AoA, an `undef` in `col_names` is an empty header cell in its place, since an AoA's columns are positional; for every other shape, which looks its columns up by name, it is skipped.
 
@@ -9182,9 +9207,11 @@ A file name ending in `.gz` is written gzip-compressed, and one ending in
     bzip2's default levels (6 and 9, as R's `gzfile` and `bzfile` use).
     A gzip file's header carries no name or time, so the same table always
     makes the same bytes.
-  - **A write that fails partway leaves a truncated file**, which
-    [`read_table`](#read_table) refuses, never one that looks whole. A
-    compressed write also croaks if the file cannot be finished.
+  - **A write that fails partway leaves no new file**, and an existing one as
+    it was, like any other write. A name written in place, such as a symlink,
+    is left truncated, which [`read_table`](#read_table) refuses, never as a
+    file that looks whole. A compressed write also croaks if the file cannot
+    be finished.
   - **Only delimited text is compressed.** A name such as `table.tex.gz` or
     `book.xlsx.bz2`, or `tex`/`xlsx` with a compressed name, is an error.
   - Both use core modules only. A `.bgz` name is an error: it promises
@@ -9209,12 +9236,12 @@ The colour is unconditional; it is not suppressed when standard output is a pipe
 
     write_table(\@data_aoh, 'table.tex');            # .tex name selects LaTeX
     write_table(\@data_aoh, $tmp_file, 'tex' => 1);  # force LaTeX for any name
-The file begins with a `%written by <script>` provenance comment: the path of the script that wrote the file, made absolute against the working directory (from `$FindBin::RealBin` and `$FindBin::RealScript` when `FindBin` is loaded; `<cwd>/-e` under `perl -e`). Up to 0.3507 it was the working directory joined to the script's base name, which named a file that did not exist when the script was run from another directory. The header row is bold and the table is ruled with `\hline`. As with every other format, `row_names` is **off** unless you ask for it, except for a HoH: pass `row_names => 1` to prepend a label column of 1-based indices. A HoH writes its outer keys as that column by default, and `row_names => 0` drops them. Cell text is LaTeX-escaped: `#`, `_`, `%`, and `&` are backslash-escaped, `<` and `>` become `\textless{}` and `\textgreater{}` (in LaTeX's default font encoding a bare `<` prints as `¡`; inside `$...$` the two macros still print, with a LaTeX warning), and a cell consisting solely of `\includesvg{...svg}` is passed through untouched. The other LaTeX specials — `\`, `$`, `{`, `}`, `^` and `~` — are left alone on purpose, so that a cell can hold LaTeX of its own: inline math such as `$p^2$`, or a macro such as `\textit{x}`. A cell that means one of them literally writes it escaped (`\$`, `\{`, `\textasciicircum{}`). A table with no columns at all is an error, since LaTeX rejects one, and it is refused before the file is opened. The `tex_*` options tune the output:
+The file begins with a `%written by <script>` provenance comment: the path of the script that wrote the file, made absolute against the working directory (from `$FindBin::RealBin` and `$FindBin::RealScript` when `FindBin` is loaded; `<cwd>/-e` under `perl -e`). Up to 0.3507 it was the working directory joined to the script's base name, which named a file that did not exist when the script was run from another directory. The header row is bold and the table is ruled with `\hline`. As with every other format, `row_names` is **off** unless you ask for it, except for a HoH: pass `row_names => 1` to prepend a label column of 1-based indices. A HoH writes its outer keys as that column by default, and `row_names => 0` drops them. Cell text is LaTeX-escaped: `#`, `_`, `%`, and `&` are backslash-escaped, `<` and `>` become `\textless{}` and `\textgreater{}` (in LaTeX's default font encoding a bare `<` prints as `¡`; inside `$...$` the two macros still print, with a LaTeX warning), and a cell consisting solely of `\includesvg{...svg}` is passed through untouched. The other LaTeX specials — `\`, `$`, `{`, `}`, `^` and `~` — are left alone on purpose, so that a cell can hold LaTeX of its own: inline math such as `$p^2$`, or a macro such as `\textit{x}`. A cell that means one of them literally writes it escaped (`\$`, `\{`, `\textasciicircum{}`). A blank line inside a bold cell or a header becomes a single line break, because `\textbf` cannot hold a paragraph break. With `tex_bold_1st_col => 0`, a row whose first cell starts with `[` or `*` gets `{}` in front of it, because LaTeX would read either as an argument of the `\\` before it. A table with no columns at all is an error, since LaTeX rejects one, and it is refused before the file is opened. The `tex_*` options tune the output:
 
     write_table(\@rows, 'table.tex',
         'tex_col_align'    => 'l',                   # 'c' (default), 'l', or 'r'
         'tex_bold_1st_col' => 0,                     # default 1: bold the first column
-        'tex_format'       => 1,                     # %.4g-format numeric cells
+        'tex_format'       => 1,                     # %.4g-format numeric cells, not row labels
         'tex_size'         => '\small',              # size directive after \begin{tabular}
         'tex_comment'      => ['run 3', 'q < 0.05'], # % comment line(s): string or array ref
     );
@@ -9310,7 +9337,7 @@ The worksheet is streamed to the file as the rows are formatted, so writing a
 workbook takes little memory beyond the data itself: a 200000 x 20 array of
 hashes needs 30 MB for a 308 MB workbook, where it used to need 1.1 GB. Like
 delimited output, a write that croaks partway (a nested reference in a late row,
-say) leaves a truncated file behind. A file that cannot seek, such as a pipe,
+say) leaves no new file, and an existing one as it was. A file that cannot seek, such as a pipe,
 still works; its worksheet is gathered in memory first. A workbook larger than
 4 GB, the most a ZIP archive holds without ZIP64, is refused.
 
@@ -9323,7 +9350,8 @@ the workbook's document **comments** property (`dc:description` in
 follow it, and a `xlsx_comment` string (or array ref of strings) is appended
 after those. A user or host name that cannot be found is left out. The login
 name is also the workbook's **Author** and **Last modified by** (`dc:creator`
-and `cp:lastModifiedBy`), which are `Stats::LikeR` when there is none. `xlsx_sheet` sets the worksheet name (default `Sheet1`). As
+and `cp:lastModifiedBy`), which are `Stats::LikeR` when there is none. `xlsx_sheet` sets the worksheet name (default `Sheet1`).
+A sheet name or comment held as bytes is read as a cell is: as UTF-8 when it is valid UTF-8, and as Latin-1 when not. As
 in `Excel::Writer::XLSX` and XlsxWriter, a name that is empty, holds any of
 `\ * ? : / [ ]`, or starts or ends with an apostrophe is an error, and so is
 one holding a character XML cannot hold. As in openpyxl, a name longer than 31
@@ -9386,7 +9414,7 @@ raw values (no cell number formats), matching the round-trip behaviour of
 | option | default | applies to | meaning |
 |---|---|---|---|
 | `data` (1st positional, or `data =>`) | *required* | both | the table: flat hash, HoA, HoH, AoH, or AoA; or, for `.xlsx`, a hash of such tables, written one worksheet per key (see *Several worksheets* above) |
-| `file` (2nd positional, or `file =>`) | *required* | both | output path; written as a delimited table, or as LaTeX when `tex` is on |
+| `file` (2nd positional, or `file =>`) | *required* | both | output path, or an object that stringifies to one (a `File::Temp`, a `Path::Tiny`); written as a delimited table, or as LaTeX when `tex` is on |
 | `sep` / `delim` | from extension (`,` for `.csv`, tab for `.tsv`), else `,` | delimited | field separator; the two are aliases. Not empty, and no NUL, quote, CR or LF |
 | `row_names` | `0` (off); `1` (on) for a HoH | both | true prepends a label column (numeric 1-based index, or the outer key for a HoH); `0` omits it. Off by default in **every** format — delimited, LaTeX and `.xlsx` alike — for every shape but a HoH. (R's `write.table` defaults it on and this once followed suit for LaTeX; it no longer does.) A HoH defaults it on, because its outer keys are the row identifiers and exist nowhere else. For a HoA/AoH a non-numeric *column name* uses that column's values as the labels and drops it from the body; a HoA without that column dies, and AoH rows without it are labelled `undef_val`, with a warning. For a HoH, an AoA or a flat hash a non-numeric string *names* the label column (the outer keys, or `1..n`), so `row_names => 'taxid'` heads it `taxid` instead of leaving the header cell empty; it dies if that name is also a column being written. A reference dies |
 | `col_names` | all columns, sorted | both | array ref selecting and ordering columns; for an AoA it also supplies the column names |
@@ -9394,7 +9422,7 @@ raw values (no cell number formats), matching the round-trip behaviour of
 | `tex` | auto: `1` when `file` ends in `.tex`, else `0` | LaTeX | write the output file as a LaTeX `tabular` instead of a delimited table; `tex => 0` forces delimited even for a `.tex` name |
 | `tex_col_align` | `'c'` | LaTeX | per-column alignment: `'c'`, `'l'`, or `'r'`; with `tex_longtable` on it sets only the `% \begin{longtable}{...}` hint |
 | `tex_bold_1st_col` | `1` (on) | LaTeX | bold the first column of each data row |
-| `tex_format` | `0` (off) | LaTeX | render numeric cells with `%.4g` |
+| `tex_format` | `0` (off) | LaTeX | render numeric cells with `%.4g`; a row label (`row_names`, or a HoH's keys) is written as it is |
 | `tex_size` | *(none)* | LaTeX | size directive emitted after `\begin{tabular}`, e.g. `\small` |
 | `tex_comment` | *(none)* | LaTeX | `%` comment line(s) at the top of the LaTeX file: a string (an object is stringified), or an array ref of strings. Every line of each is a comment: a line break inside one opens a new `% ` line |
 | `tex_longtable` | `0` (off) | LaTeX | write only the table body (header + data rows + `\hline`, no `\begin{tabular}`/`\end{tabular}` or column spec) for `\input{}` into a caller-supplied `longtable`; implies `tex => 1`, and emits a `% \begin{longtable}{...}` hint with one `tex_col_align` char per column |

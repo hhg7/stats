@@ -8839,6 +8839,7 @@ typedef struct {
 	bool *num; // the field is a number the caller held as one, not as a string: see wt_cell()
 	SV **scr;
 	size_t n; // fields filled so far in this record
+	bool label; // the first field is a row label, which tex_format leaves alone
 	SV *who; // how a croak names the table (WtFrame.who); NULL = plain "write_table"
 } WtRow;
 
@@ -8891,7 +8892,10 @@ read_table() would otherwise not see the record at all:
   read_table()'s default comment marker is '#', a marker followed by a blank
   or the end of the line is skipped, and with header => 0 any line starting
   with one is.  Quoted, the line starts with '"' instead.  csv.writer has no
-  comment character to guard, so this one is read_table()'s alone.
+  comment character to guard, so this one is read_table()'s alone.  An empty
+  first field before a separator that starts with '#' starts the line with one
+  too, and is quoted for the same reason: up to 0.3509 write_table(sep => '#')
+  wrote such a record as "##5" or "#", and read_table() skipped it.
 
 A separator of more than one byte can also be made by the field's end and the
 separator written after it.  read_table() cuts a field at the first separator
@@ -8915,7 +8919,7 @@ static bool wt_needs_quotes(const char *restrict f, STRLEN len, size_t i, size_t
 			if (f[k] != ' ' && f[k] != '\t') blank = 0;
 		if (blank) return TRUE;
 	}
-	if (i == 0 && len && f[0] == '#') return TRUE;
+	if (i == 0 && (len ? f[0] : n > 1 && sep_len ? sep[0] : '\0') == '#') return TRUE;
 	for (STRLEN k = 0; k < len; k++) {
 		const char c = f[k];
 		if (c == '"' || c == '\n' || c == '\r'
@@ -9025,6 +9029,7 @@ static void wt_row_init(pTHX_ WtRow *restrict R, size_t width) {
 	for (size_t i = 0; i < width; i++) av_push(scr_av, newSV(0));
 	R->scr = AvARRAY(scr_av); // stable: nothing is pushed after this
 	R->n = 0;
+	R->label = FALSE;
 	R->who = NULL;
 }
 
@@ -9074,6 +9079,7 @@ for the string it was printed as.*/
 static void wt_cell(pTHX_ WtRow *restrict R, SV *cell, const char *undef_val, STRLEN undef_len) {
 	if (cell && SvGMAGICAL(cell)) {
 		wt_row_own(aTHX_ R); // the FETCH below can free or rewrite the cells read before it
+		sv_hold(aTHX_ cell); // see wt_got()
 		mg_get(cell); // no restrict on cell: it is the caller's, or a proxy perl made
 	}
 	if (!cell || !SvOK(cell)) { wt_field(R, undef_val, undef_len); return; }
@@ -9106,9 +9112,17 @@ static HE *wt_fetch(pTHX_ HV *hv, SV *key) {
 
 /*A value from one of the caller's containers, with its get magic run: what
 hv_iterval(), HeVAL() and av_fetch() hand back from a tied hash or array is a
-proxy with no value until then.  NULL stays NULL.*/
+proxy with no value until then.  NULL stays NULL.
+
+A value with get magic is held to the end of the enclosing scope, since its
+own FETCH can delete it from its container.  Perl before 5.18 also clears such
+a value when nothing else holds it, and a DEBUGGING perl before 5.14 aborts
+there ("Assertion `!SvROK(sv) || !SvRV(sv)' failed" in mg_get()).*/
 static SV *wt_got(pTHX_ SV *sv) {
-	if (sv) SvGETMAGIC(sv);
+	if (sv && SvGMAGICAL(sv)) {
+		sv_hold(aTHX_ sv);
+		mg_get(sv);
+	}
 	return sv;
 }
 
@@ -9189,6 +9203,54 @@ static void wt_close_checked(pTHX_ PerlIO *fh, const char *file) {
 #ifndef W_OK
 #  define W_OK 2 // access(2)'s write test; perl.h does not define it everywhere
 #endif
+
+/*Run the rest of the call without the pragmas of the code that made it.
+
+An XSUB runs under its caller's COP, and perl's own functions look there for
+lexical pragmas.  PerlIO_open() and PerlIO_fdopen() take the layers of the
+caller's `use open`: up to 0.3509 a script that said use open qw(:std
+:encoding(UTF-8)) got an .xlsx whose bytes had been encoded as text, which
+nothing could open, and no error.  sv_2pv() writes a number with the locale's
+decimal comma under `use locale`, so 1.5 went into an .xlsx as the text "1,5".
+`use bytes` hides a string's UTF-8 flag.
+
+PL_curcop is pointed at a copy of the COP with those bits off, so messages
+still name the caller's file and line.  The caller's own COP is part of its
+optree, which threads share, and is never written.  The copy is on the heap,
+and the save stack frees it after it has put PL_curcop back, however the call
+ends.  Perl code called meanwhile (a FETCH, a __WARN__ handler) runs under its
+own COPs.
+
+Perls before 5.20 do not ask the pragma: once POSIX::setlocale() has set
+LC_NUMERIC, every number they format has its comma (5.10.1 and 5.16.3 wrote
+"1,5" with no `use locale` anywhere).  There LC_NUMERIC is put to "C" for the
+call through perl's own macros, and put back at its end.*/
+#if PERL_VERSION < 20 && defined(USE_LOCALE_NUMERIC)
+#  define WT_NUMERIC_BY_HAND
+static void wt_numeric_back(pTHX_ void *unused) {
+	PERL_UNUSED_ARG(unused);
+	SET_NUMERIC_LOCAL();
+}
+#endif
+static void wt_plain_hints(pTHX) {
+#ifdef WT_NUMERIC_BY_HAND
+	if (!PL_numeric_standard) {
+		SET_NUMERIC_STANDARD();
+		SAVEDESTRUCTOR_X(wt_numeric_back, NULL);
+	}
+#endif
+	COP *cop; // no restrict: PL_curcop is pointed at it
+	Newx(cop, 1, COP);
+	SAVEFREEPV(cop);
+	*cop = *PL_curcop;
+	cop->cop_hints &= ~(HINT_LEXICAL_IO_IN | HINT_LEXICAL_IO_OUT | HINT_LOCALE | HINT_BYTES
+#ifdef HINT_LOCALE_PARTIAL
+		| HINT_LOCALE_PARTIAL // use locale ':not_characters', perl 5.16 to 5.26
+#endif
+		);
+	SAVEVPTR(PL_curcop);
+	PL_curcop = cop;
+}
 
 /*Open the output file for write_table(); mode is "wb" or "w".  Returns NULL
 with errno set when it cannot be opened, for wt_open_failed().
@@ -9321,6 +9383,34 @@ static void wt_headers_given(pTHX_ AV *headers_av, SV *col_names_sv, bool positi
 		sv_setsv_nomg(copy, cv);
 		av_push(headers_av, copy);
 	}
+}
+
+/*headers_av without the column row_names names, which is written as the label
+column instead; a new mortal array.*/
+static AV *wt_headers_unlabeled(pTHX_ AV *headers_av, SV *row_names_sv) {
+	AV *kept = (AV*)sv_2mortal((SV*)newAV());
+	for (SSize_t i = 0; i <= av_len(headers_av); i++) {
+		SV **h = av_fetch(headers_av, i, 0);
+		if (h && *h && !sv_eq(*h, row_names_sv)) av_push(kept, newSVsv(*h));
+	}
+	return kept;
+}
+
+/*The caller's col_names as a reference to a plain array of this call's own, a
+mortal: each name is FETCHed here once, and nothing a later FETCH does to the
+caller's array changes it.  Up to 0.3509 the test for a row_names that is also
+a column of a HoH read a tied name before its FETCH, and missed it.*/
+static SV *wt_col_names_own(pTHX_ SV *col_names_sv) {
+	AV *from = (AV*)SvRV(col_names_sv); // no restrict: the caller's
+	AV *own = newAV();
+	SV *ref = sv_2mortal(newRV_noinc((SV*)own));
+	for (SSize_t i = 0; i <= av_len(from); i++) {
+		SV **c = av_fetch(from, i, 0);
+		SV *copy = newSV(0);
+		av_push(own, copy); // in the array before the FETCH, so one that dies leaks nothing
+		if (c && wt_got(aTHX_ *c)) sv_setsv_nomg(copy, *c);
+	}
+	return ref;
 }
 
 // Does col_names name at least one column?  Only an undef element does not.
@@ -9610,6 +9700,16 @@ static void sys_bytes_as_text(pTHX_ SV *sv) {
 	if (!sv || SvUTF8(sv) || !SvPOK(sv)) return;
 	if (is_utf8_string((const U8*)SvPVX_const(sv), SvCUR(sv))) SvUTF8_on(sv);
 }
+/*A copy of one of the caller's strings as text, by the same rule: a cell's bytes
+are read that way too, and up to 0.3509 a sheet name, a workbook's key or an
+xlsx_comment held as UTF-8 bytes was not, so "Donn\xc3\xa9es" named a sheet
+"DonnÃ©es" above cells that were right.  The caller owns the copy.*/
+static SV *wt_text_copy(pTHX_ SV *sv) {
+	SV *t = newSVpvs("");
+	sv_catsv_nomg(t, sv);
+	sys_bytes_as_text(aTHX_ t);
+	return t;
+}
 static SV *xlsx_written_by(pTHX_ SV **author) {
 	SV *path = provenance_path(aTHX);
 	SV *out = sv_2mortal(newSVpvs("written by "));
@@ -9642,6 +9742,50 @@ static SV *xlsx_written_by(pTHX_ SV **author) {
 	return out;
 }
 
+/*Join the paragraphs of an escaped cell that goes inside \textbf{}, in place.
+
+\textbf's argument may not hold a paragraph break, which is a blank line or a
+form feed to TeX: up to 0.3509 a header or a bold first cell such as
+"dose\n\nmg" stopped the document with "Paragraph ended before \text@command
+was complete".  Each break, with the blanks after it, becomes one line end,
+which TeX sets as a space.  That is also what a c, l or r column makes of a
+break outside \textbf.  A single line end is left as it is.*/
+static void tex_one_paragraph(pTHX_ SV *sv) {
+	char *s = SvPVX(sv); // our own buffer, never shared; no restrict: SvEND() reads it too
+	const STRLEN len = SvCUR(sv);
+	STRLEN to = 0; // the bytes kept so far; read after the loop
+	for (STRLEN i = 0; i < len; ) {
+		if (s[i] != '\n' && s[i] != '\r' && s[i] != '\f') { s[to++] = s[i++]; continue; }
+		size_t ends = 0; // the run's line ends, CR LF being one
+		bool feed = FALSE; // the run holds a form feed
+		STRLEN k = i; // where the run of blanks and breaks ends; read after the loop
+		STRLEN last = i; // just past its last break
+		for (; k < len && (s[k] == ' ' || s[k] == '\t' || s[k] == '\n' || s[k] == '\r' || s[k] == '\f'); k++) {
+			if (s[k] == '\f') feed = TRUE;
+			else if (s[k] == '\n' || (s[k] == '\r' && !(k + 1 < len && s[k + 1] == '\n'))) ends++;
+			else continue;
+			last = k + 1;
+		}
+		if (feed || ends > 1) { s[to++] = '\n'; i = last; }
+		else while (i < last) s[to++] = s[i++];
+	}
+	s[to] = '\0';
+	SvCUR_set(sv, to);
+}
+
+/*Would LaTeX take this escaped cell, the first of a row, for an argument of the
+\\ that ends the row before it?  \\ looks past blanks and one line end for a
+'*' and for a '[', which opens its optional length.  Up to 0.3509 a first cell
+"[0.1, 0.5]" stopped the document with "Missing number", and one starting with
+'*' lost it, when tex_bold_1st_col => 0 left the cell outside \textbf{}.*/
+static bool tex_opens_newline_arg(pTHX_ SV *sv) {
+	const char *s = SvPVX_const(sv);
+	const STRLEN len = SvCUR(sv);
+	STRLEN k = 0; // the first byte that is no blank; read after the loop
+	while (k < len && (s[k] == ' ' || s[k] == '\t' || s[k] == '\n' || s[k] == '\r')) k++;
+	return k < len && (s[k] == '[' || s[k] == '*');
+}
+
 /*Emit one header record -- bold cells joined by " & ", no row terminator.
 Factored out because 'tex_longtable_head' writes the same record twice
 (\endfirsthead and \endhead), and the two must never drift apart.*/
@@ -9654,6 +9798,7 @@ static void tex_put_header_row(pTHX_ PerlIO *fh, AV *header, size_t ncols, SV *s
 		const char *cs = cv ? SvPV(cv, head_len) : "";
 		TEX_PUTS(fh, "\\textbf{");
 		tex_escape_sv(aTHX_ scratch, cs, head_len, cv ? (SvUTF8(cv) ? 1 : 0) : 0, 0);
+		tex_one_paragraph(aTHX_ scratch);
 		PerlIO_write(fh, SvPVX(scratch), SvCUR(scratch));
 		PerlIO_putc(fh, '}');
 	}
@@ -9828,7 +9973,10 @@ static void wt_tex_begin(pTHX_ WtTex *restrict T, const WtRow *restrict R)
 
 /*One data record, rendered as it arrives; the first record is the header.
 A field is the bytes as they came out of the cell, and is told to be UTF-8 or
-read as Latin-1 the way wt_tex_begin() treats a header field.*/
+read as Latin-1 the way wt_tex_begin() treats a header field.
+
+tex_format is for the data, and leaves a row label as it is: up to 0.3509 the
+taxids 10090 and 10091 of a HoH were both labeled 1.009e+04.*/
 static void wt_tex_row(pTHX_ WtTex *restrict T, const WtRow *restrict R)
 {
 	if (!T->fh) { wt_tex_begin(aTHX_ T, R); return; }
@@ -9850,8 +9998,11 @@ static void wt_tex_row(pTHX_ WtTex *restrict T, const WtRow *restrict R)
 			cs = SvPV(T->cell, cell_len);
 			utf8 = TRUE;
 		}
-		if (bold) TEX_PUTS(fh, "\\textbf{");
-		tex_escape_sv(aTHX_ scratch, cs, cell_len, utf8, T->do_format);
+		tex_escape_sv(aTHX_ scratch, cs, cell_len, utf8, T->do_format && !(j == 0 && R->label));
+		if (bold) {
+			tex_one_paragraph(aTHX_ scratch);
+			TEX_PUTS(fh, "\\textbf{");
+		} else if (j == 0 && tex_opens_newline_arg(aTHX_ scratch)) TEX_PUTS(fh, "{}");
 		PerlIO_write(fh, SvPVX(scratch), SvCUR(scratch));
 		if (bold) PerlIO_putc(fh, '}');
 	}
@@ -11261,7 +11412,7 @@ static void wt_frame_write(pTHX_ WtFrame *restrict F, const WtOpts *restrict O, 
 		HV *data_hv = (HV*)data_ref;
 		WtRow R;
 		wt_row_init(aTHX_ &R, num_headers + 1);
-		R.who = who;
+		R.who = who; R.label = inc_rownames;
 		for (size_t i = 0; i < num_rows; i++) {
 			ENTER; SAVETMPS; // a tied row's proxies, freed a row at a time
 			R.n = 0;
@@ -11306,7 +11457,7 @@ static void wt_frame_write(pTHX_ WtFrame *restrict F, const WtOpts *restrict O, 
 			&n_unnamed, &first_unnamed);
 		WtRow R;
 		wt_row_init(aTHX_ &R, num_headers + 1);
-		R.who = who;
+		R.who = who; R.label = inc_rownames;
 // Give the single row a default numeric identifier if row names are on
 		if (inc_rownames) wt_field(&R, "1", 1);
 		for (size_t j = 0; j < num_headers; j++) {
@@ -11334,16 +11485,7 @@ static void wt_frame_write(pTHX_ WtFrame *restrict F, const WtOpts *restrict O, 
 		if (inc_rownames && rn_name) {
 			rownames_col = rn_name;
 			rownames_len = rn_name_len;
-			AV *filtered_headers = (AV*)sv_2mortal((SV*)newAV());
-			for (SSize_t i = 0; i <= av_len(headers_av); i++) {
-				SV **h_ptr = av_fetch(headers_av, i, 0);
-				if (!h_ptr || !*h_ptr) continue;
-				SV *h_sv = *h_ptr;
-				if (!sv_eq(h_sv, row_names_sv)) {
-					av_push(filtered_headers, newSVsv(h_sv));
-				}
-			}
-			headers_av = filtered_headers;
+			headers_av = wt_headers_unlabeled(aTHX_ headers_av, row_names_sv);
 		}
 		const size_t num_headers = wt_emit_header(aTHX_ S, headers_av,
 			!inc_rownames ? NULL : rownames_col ? rownames_col : "", rownames_len,
@@ -11377,7 +11519,7 @@ static void wt_frame_write(pTHX_ WtFrame *restrict F, const WtOpts *restrict O, 
 		}
 		WtRow R;
 		wt_row_init(aTHX_ &R, num_headers + 1);
-		R.who = who;
+		R.who = who; R.label = inc_rownames;
 		char rn_buf[TYPE_DIGITS(UV) + 1];
 		for (size_t i = 0; i < max_rows; i++) {
 			ENTER; SAVETMPS; // a tied column's proxies, freed a row at a time
@@ -11426,23 +11568,14 @@ static void wt_frame_write(pTHX_ WtFrame *restrict F, const WtOpts *restrict O, 
 		if (inc_rownames && rn_name) {
 			rownames_col = rn_name;
 			rownames_len = rn_name_len;
-			AV *filtered_headers = (AV*)sv_2mortal((SV*)newAV());
-			for (SSize_t i = 0; i <= av_len(headers_av); i++) {
-				SV **h_ptr = av_fetch(headers_av, i, 0);
-				if (!h_ptr || !*h_ptr) continue;
-				SV *h_sv = *h_ptr;
-				if (!sv_eq(h_sv, row_names_sv)) {
-					av_push(filtered_headers, newSVsv(h_sv));
-				}
-			}
-			headers_av = filtered_headers;
+			headers_av = wt_headers_unlabeled(aTHX_ headers_av, row_names_sv);
 		}
 		const size_t num_headers = wt_emit_header(aTHX_ S, headers_av,
 			!inc_rownames ? NULL : rownames_col ? rownames_col : "", rownames_len,
 			&n_unnamed, &first_unnamed);
 		WtRow R;
 		wt_row_init(aTHX_ &R, num_headers + 1);
-		R.who = who;
+		R.who = who; R.label = inc_rownames;
 		char rn_buf[TYPE_DIGITS(UV) + 1];
 		for (size_t i = 0; i < num_rows; i++) {
 			ENTER; SAVETMPS; // a tied row's proxies, freed a row at a time
@@ -11524,7 +11657,7 @@ static void wt_frame_write(pTHX_ WtFrame *restrict F, const WtOpts *restrict O, 
 		n_unnamed -= widest - header_width; // the widened cells, warned about as long rows instead
 		WtRow R;
 		wt_row_init(aTHX_ &R, num_headers + 1);
-		R.who = who;
+		R.who = who; R.label = inc_rownames;
 		char rn_buf[TYPE_DIGITS(UV) + 1]; // numeric row labels, printed before reuse (see HoA)
 		size_t rn = 0; // the last row label written
 		for (SSize_t r = data_start; r <= last; r++) {
@@ -11547,6 +11680,9 @@ static void wt_frame_write(pTHX_ WtFrame *restrict F, const WtOpts *restrict O, 
 	} else if (is_empty) {// no rows: the header alone
 		if (col_names_sv && SvOK(col_names_sv))
 			wt_headers_given(aTHX_ headers_av, col_names_sv, FALSE);
+/* The label column is not a data column too, as for a HoA or AoH with rows: up
+  to 0.3509 a table that happened to have none had 'gene,gene,n' for a header. */
+		if (inc_rownames && rn_name) headers_av = wt_headers_unlabeled(aTHX_ headers_av, row_names_sv);
 		const char *rn_header = !inc_rownames ? NULL : rn_name ? rn_name : "";
 		(void)wt_emit_header(aTHX_ S, headers_av, rn_header,
 			rn_header == rn_name ? rn_name_len : 0, &n_unnamed, &first_unnamed);
@@ -11627,7 +11763,9 @@ writes it, and t/tied.fetch.once.t checks that no tied value is FETCHed twice.
 Copying it first (frame_untied() with UNTIE_COLS and UNTIE_ROWS) was tried, and
 on perls up to 5.16 a FETCH that died inside the copy leaked an SV, which
 t/write_table.t catches.  So a tied value says nothing either way, and a
-workbook needs at least one sheet that is not tied for it to be recognised.*/
+workbook needs at least one sheet that is not tied for it to be recognised.
+
+What it holds is held to the end of the caller's scope.*/
 static unsigned short int wt_value_kind(pTHX_ SV *v) // 0 = not an array or hash, 1 = empty, 2 = a column or row, 3 = a frame, 4 = tied, not looked into
 {
  //not restrict: v is perl-managed, and a tied FETCH can reach it again
@@ -11635,13 +11773,14 @@ static unsigned short int wt_value_kind(pTHX_ SV *v) // 0 = not an array or hash
 	SV *c = SvRV(v);
 	if ((SvTYPE(c) == SVt_PVAV || SvTYPE(c) == SVt_PVHV) && SvRMAGICAL(c) && mg_find(c, PERL_MAGIC_tied))
 		return 4;
-	SV *first = NULL; // the first defined element; read after the loops
+	bool found = FALSE; // a defined element was seen ...
+	bool ref = FALSE; // ... and it is a reference
 	if (SvTYPE(c) == SVt_PVAV) {
-		AV *av = (AV*)c;
-		for (SSize_t i = 0; !first && i <= av_len(av); i++) {
+		AV *av = (AV*)sv_hold(aTHX_ c); // an element's FETCH can free it: up to 0.3509 that was a segfault
+		for (SSize_t i = 0; !found && i <= av_len(av); i++) {
 			SV **e = av_fetch(av, i, 0);
 			SV *ev = e ? wt_got(aTHX_ *e) : NULL;
-			if (ev && SvOK(ev)) first = ev;
+			if (ev && SvOK(ev)) { found = TRUE; ref = cBOOL(SvROK(ev)); }
 		}
 	} else if (SvTYPE(c) == SVt_PVHV) {
 		HV *hv = (HV*)c;
@@ -11649,24 +11788,25 @@ static unsigned short int wt_value_kind(pTHX_ SV *v) // 0 = not an array or hash
   one and for its reason: iterating would give every row of a HoH an iterator,
   which t/write_table.quoting.t checks it does not have. */
 		if (SvRMAGICAL((SV*)hv)) {
+			sv_hold(aTHX_ c); // as an array is
 			ITER_KEEP_BEGIN(hv);
 			hv_iterinit(hv);
-			for (HE *e; !first && (e = hv_iternext(hv)) != NULL; ) {
+			for (HE *e; !found && (e = hv_iternext(hv)) != NULL; ) {
 				SV *ev = wt_got(aTHX_ hv_iterval(hv, e));
-				if (ev && SvOK(ev)) first = ev;
+				if (ev && SvOK(ev)) { found = TRUE; ref = cBOOL(SvROK(ev)); }
 			}
 			ITER_KEEP_END;
 		} else if (HvARRAY(hv)) {
 			HE **arr = HvARRAY(hv); // no restrict: the hash's own bucket array
-			for (size_t b = 0; !first && b <= (size_t)HvMAX(hv); b++)
-				for (HE *he = arr[b]; !first && he; he = HeNEXT(he)) {
+			for (size_t b = 0; !found && b <= (size_t)HvMAX(hv); b++)
+				for (HE *he = arr[b]; !found && he; he = HeNEXT(he)) {
 					SV *ev = HeVAL(he);
-					if (ev != &PL_sv_placeholder && SvOK(ev)) first = ev;
+					if (ev != &PL_sv_placeholder && SvOK(ev)) { found = TRUE; ref = cBOOL(SvROK(ev)); }
 				}
 		}
 	} else return 0;
-	if (!first) return 1;
-	return SvROK(first) ? 3 : 2;
+	if (!found) return 1;
+	return ref ? 3 : 2;
 }
 
 /*Is the hash handed to write_table() a workbook -- a hash of data frames, one
@@ -11680,21 +11820,36 @@ or HoH of no rows it always was.
 Up to 0.34 such a hash was taken for a HoA or HoH, and refused as one: "Cannot
 write nested reference types to table".*/
 static bool wt_is_book(pTHX_ HV *hv) {
-	SV *frame_key = NULL, *other_key = NULL; // a key whose value is a frame, and one whose value is neither a frame nor empty
+	SV *frame_key = sv_newmortal(); // a key whose value is a frame; undef = none seen
+	SV *other_key = sv_newmortal(); // one whose value is neither a frame nor empty
 	ITER_KEEP_BEGIN(hv);
 	hv_iterinit(hv);
 	for (HE *e; (e = hv_iternext(hv)) != NULL; ) {
-		const unsigned short int kind = wt_value_kind(aTHX_ wt_got(aTHX_ hv_iterval(hv, e)));
-		if (kind == 3 && !frame_key) frame_key = sv_2mortal(newSVsv(hv_iterkeysv(e)));
-		else if ((kind == 0 || kind == 2) && !other_key) other_key = sv_2mortal(newSVsv(hv_iterkeysv(e)));
-		if (frame_key && other_key) break;
+/* Reading the value can run a FETCH, unless it is a plain hash or no reference
+  at all, and a FETCH can delete the entry e: up to 0.3509 its key was read from
+  freed memory then.  So the key is copied first, but only where a FETCH can
+  run: doing it for every row of a 200000-row HoH took write_table from 0.36 s
+  to 0.42 s. */
+		SV *v = hv_iterval(hv, e);
+		const bool fetches = v && (SvGMAGICAL(v) || (SvROK(v)
+			&& (SvTYPE(SvRV(v)) != SVt_PVHV || SvRMAGICAL(SvRV(v)))));
+		SV *key = NULL; // e's key, a mortal copy; NULL until it is wanted
+		if (fetches) {
+			ENTER; SAVETMPS;
+			key = hv_iterkeysv(e);
+		}
+		const unsigned short int kind = wt_value_kind(aTHX_ wt_got(aTHX_ v));
+		if (kind == 3 && !SvOK(frame_key)) sv_setsv(frame_key, key ? key : hv_iterkeysv(e));
+		else if ((kind == 0 || kind == 2) && !SvOK(other_key)) sv_setsv(other_key, key ? key : hv_iterkeysv(e));
+		if (fetches) { FREETMPS; LEAVE; }
+		if (SvOK(frame_key) && SvOK(other_key)) break;
 	}
 	ITER_KEEP_END;
-	if (frame_key && other_key)
+	if (SvOK(frame_key) && SvOK(other_key))
 		croak("write_table: the value of '%" SVf "' is a data frame, which makes 'data' a workbook "
 			"of one worksheet per key, but the value of '%" SVf "' is not a data frame\n",
 			SVfARG(frame_key), SVfARG(other_key));
-	return frame_key != NULL;
+	return cBOOL(SvOK(frame_key));
 }
 
 /*Check a worksheet name, a UTF-8 SV, as Excel::Writer::XLSX 1.15 and XlsxWriter
@@ -17248,17 +17403,29 @@ test_skip_row_with_newline), but there a '"' that does not start its field
 opens nothing (test_skiprows_infield_quote, gh-14459), where the parse of a
 row that is read would open one.  Nothing else about the line is read: only
 where each field starts, so that a quote there can be followed.  With a regex
-sep the separators are found by the regex (rx_ok and line_utf8 as the parse
-works them out), and on a line it cannot be matched against only the first
-field is looked at.*/
+sep the separators are found by the regex, which meets the line as the parse
+would show it (rx_utf8 and rx_chars, as in _parse_csv_file()), and on a line it
+cannot be matched against only the first field is looked at.  *q_line is set to
+lineno when a quote opens on this line, for the message about one that never
+closes.*/
 static const char *xlsx_find(const char *restrict p, const char *restrict end,
 	const char *restrict needle, size_t nlen); //defined with the .xlsx reader
 
 static bool S_skip_line_quoted(pTHX_ char *line, size_t len, bool open,
 	const char *restrict sep_str, size_t sep_len, REGEXP *restrict rx, SV *line_sv,
-	bool rx_ok, bool line_utf8, bool sep_ws){ //line and line_sv not restrict: line points into line_sv's buffer
+	bool rx_utf8, bool rx_chars, bool sep_ws, size_t *restrict q_line, size_t lineno){ //line and line_sv not restrict: line points into line_sv's buffer
 	size_t i = 0;
 	bool inq = open;
+	bool rx_ok = TRUE; //the regex may be matched against this line
+	bool line_utf8 = rx_utf8; //...as UTF-8
+	if (rx_utf8)
+		rx_ok = cBOOL(is_utf8_string((const U8*)line, (STRLEN)len));
+	else if (rx_chars) {
+		size_t h = 0; //the first byte >= 0x80
+		while (h < len && !((U8)line[h] & 0x80))
+			h++;
+		line_utf8 = h < len && is_utf8_string((const U8*)line + h, (STRLEN)(len - h));
+	}
 	for (;;) {
 		if (inq) {
 			for (;;) {
@@ -17280,6 +17447,7 @@ static bool S_skip_line_quoted(pTHX_ char *line, size_t len, bool open,
 			if (i < len && line[i] == '"') {
 				i++;
 				inq = TRUE;
+				*q_line = lineno;
 				continue;
 			}
 		}
@@ -17401,6 +17569,21 @@ PERL_STATIC_INLINE void S_av_push_own(pTHX_ AV *restrict av, SV *restrict sv){
 	if (AvFILLp(av) >= AvMAX(av))
 		av_extend(av, AvFILLp(av) + 1);
 	AvARRAY(av)[++AvFILLp(av)] = sv;
+}
+
+/*Hand the callback the text of a comment line that comes before the first row,
+as a reference to a string where a row is a reference to an array: read_table
+may find that it is a commented-out header ("# id,val").*/
+static void S_emit_comment(pTHX_ SV *callback, const char *restrict line, size_t len){
+	dSP;
+	ENTER;
+	SAVETMPS;
+	PUSHMARK(SP);
+	XPUSHs(sv_2mortal(newRV_noinc(newSVpvn(line, len))));
+	PUTBACK;
+	call_user_sv(aTHX_ callback, G_DISCARD);
+	FREETMPS;
+	LEAVE;
 }
 
 /*Hand a finished row to the callback (streaming) or to @$data (slurp), and
@@ -19110,6 +19293,15 @@ counts them; the count says how many there are past that.*/
 			for (size_t c = 0; c < x->ncol; c++) //the last column of the name, which wins
 				if (sv_eq(x->col[c], rn))
 					rn_c = (SSize_t)c;
+/*rn is bytes, as the file's names are, but col_names may have given a column its
+name as characters, whose buffer holds those bytes.*/
+			for (size_t c = 0; rn_c < 0 && c < x->ncol; c++) {
+				STRLEN cl, rl;
+				const char *cp = SvPV_const(x->col[c], cl);
+				const char *rp = SvPV_const(rn, rl);
+				if (cl == rl && memEQ(cp, rp, cl))
+					rn_c = (SSize_t)c;
+			}
 			if (rn_c < 0)
 				croak("\"%" SVf "\" isn't in the header of %s\n", SVfARG(rn), file);
 		} else if (nf < 5)
@@ -20127,7 +20319,11 @@ static void xlsx_ws_blank_rows(pTHX_ xlsx_ws *restrict w, size_t n){
 	w->held = w->row;
 	w->row  = newAV();
 	av_extend(w->row, (SSize_t)(w->width - 1));
-	for (size_t k = 0; k < n; k++)
+/*A hash of hashes leaves a blank row out (see xlsx_ws_row_end()).  Its plan is
+installed by the first of these rows when read_table was still waiting for a
+data row, under auto_row_names, and the rows after that one would reach
+S_fast_row(), which refuses a row with no name; up to 0.3509 they did.*/
+	for (size_t k = 0; k < n && !(w->plan->active && w->plan->mode == 2); k++)
 		xlsx_ws_emit(aTHX_ w); //leaves w->row an empty AV for the next one
 	SvREFCNT_dec((SV*)w->row);
 	w->row  = w->held;
@@ -39776,20 +39972,23 @@ PPCODE:
 {
 	SV *data_sv = NULL, *file_sv = NULL;
 	Stack_off_t arg_idx = 0;
+	wt_plain_hints(aTHX);
  // Mimic the Perl shift logic
 	if (arg_idx < items && SvROK(ST(arg_idx))) {
 		int type = SvTYPE(SvRV(ST(arg_idx)));
 		if (type == SVt_PVHV || type == SVt_PVAV) {
-			data_sv = ST(arg_idx);
+			data_sv = sv_mortalcopy(ST(arg_idx)); // a copy, as every option below is
 			arg_idx++;
 		}
 	}
 /* Only consume a positional file argument if it is a plain string that is
   NOT one of the named option keys. Otherwise write_table(data=>..., file=>...)
-  would grab the literal string "data" as the filename.*/
+  would grab the literal string "data" as the filename.  An object that
+  overloads "" (a File::Temp, a Path::Tiny) names a file too, as it does for
+  read_table(); up to 0.3509 only file => took one. */
 	if (arg_idx < items) {
 		SV *cand = ST(arg_idx);
-		if (SvOK(cand) && !SvROK(cand)) {
+		if (SvOK(cand) && (!SvROK(cand) || SvAMAGIC(cand))) {
 			const char *k = SvPV_nolen(cand);
 			if (!(strEQ(k, "data") || strEQ(k, "file") || strEQ(k, "col_names") ||
 				  strEQ(k, "row_names") || strEQ(k, "sep") || strEQ(k, "delim") ||
@@ -39801,7 +40000,7 @@ PPCODE:
 				  strEQ(k, "xlsx") || strEQ(k, "xlsx_sheet") ||
 				  strEQ(k, "xlsx_comment") || strEQ(k, "xlsx_freeze_rows") ||
 				  strEQ(k, "xlsx_freeze_cols") || strEQ(k, "quiet"))) {
-				file_sv = cand;
+				file_sv = sv_mortalcopy(cand);
 				arg_idx++;
 			}
 		}
@@ -39853,19 +40052,24 @@ PPCODE:
 	for (; arg_idx < items; arg_idx += 2) {
 		if (arg_idx + 1 >= items) usage_croak(aTHX_ "write_table", "odd number of arguments passed");
 		const char *key = SvPV_nolen(ST(arg_idx));
-		SV *val = ST(arg_idx + 1);
+/* A copy: the stack holds the caller's own variables, and pointers into this
+  one are used until the file is written.  Up to 0.3509 a cell whose FETCH
+  assigned to the variable passed as sep or tex_col_align had it read from
+  freed memory. */
+		SV *val = sv_mortalcopy(ST(arg_idx + 1));
 		if (strEQ(key, "data")) data_sv = val;
 		else if (strEQ(key, "col_names")) col_names_sv = val;
 		else if (strEQ(key, "file")) file_sv = val;
 		else if (strEQ(key, "row_names")) row_names_sv = val;
  // Check for either "sep" or "delim" and mark as explicitly provided
 		else if (strEQ(key, "sep") || strEQ(key, "delim")) {
-/* The separator is written as its bytes, as the cells are; see wt_cell() for
-  the get magic run once and the _nomg read after it. */
-			SvGETMAGIC(val);
 			if (!SvOK(val) || SvROK(val))
 				usage_croak(aTHX_ "write_table", "'%s' must be a string", key);
-			sep = SvPV_nomg(val, sep_len);
+/* UTF-8 when its bytes are, and Latin-1 read and encoded when not, as a cell
+  is: up to 0.3509 sep => "\xa7" put the byte A7 between UTF-8 fields.
+  read_table() reads the same string the same way (_sep_as_in()). */
+			SV *text = sv_2mortal(wt_text_copy(aTHX_ val));
+			sep = SvPVutf8(text, sep_len);
 			explicit_sep = 1;
 		}
 		else if (strEQ(key, "undef_val")) {
@@ -40009,6 +40213,7 @@ PPCODE:
 		if (!SvROK(col_names_sv) || SvTYPE(SvRV(col_names_sv)) != SVt_PVAV) {
 			usage_croak(aTHX_ "write_table", "'col_names' must be an ARRAY reference");
 		}
+		col_names_sv = wt_col_names_own(aTHX_ col_names_sv);
 	}
 /* A hash whose values are data frames is a workbook, written as one worksheet
   per key (wt_is_book()).  Only an .xlsx file holds more than one table, and a
@@ -40026,26 +40231,29 @@ PPCODE:
   intact, and read as UTF-8 from a copy: the bytes of a Latin-1 name used to go
   into workbook.xml as they were, which is not UTF-8.*/
 	AV *names = NULL; // .xlsx only
+	AV *keys = NULL; // a workbook only: the key of 'data' each name was read from, in the same order
 	AV *long_names = NULL; // those over 31 characters, warned about at the end, with the other warnings
 	if (book) {
 		HV *hv = (HV*)data_ref;
 		names = (AV*)sv_2mortal((SV*)newAV());
+		keys = (AV*)sv_2mortal((SV*)newAV());
 		ITER_KEEP_BEGIN(hv);
 		hv_iterinit(hv);
 		for (HE *e; (e = hv_iternext(hv)) != NULL; ) {
 			ENTER; SAVETMPS; // hv_iterkeysv()'s mortal copy, freed once it is copied
-			av_push(names, newSVsv(hv_iterkeysv(e)));
+			av_push(keys, newSVsv(hv_iterkeysv(e)));
 			FREETMPS; LEAVE;
 		}
 		ITER_KEEP_END;
-		const size_t n = (size_t)(av_len(names) + 1);
+		const size_t n = (size_t)(av_len(keys) + 1);
 		if (n > XLSX_MAX_SHEETS)
 			croak("write_table: 'data' has %" UVuf " keys, more than the %" UVuf " worksheets "
 				"an .xlsx file without ZIP64 can hold\n", (UV)n, (UV)XLSX_MAX_SHEETS);
-		sortsv(AvARRAY(names), n, Perl_sv_cmp);
+		sortsv(AvARRAY(keys), n, Perl_sv_cmp);
+		for (size_t i = 0; i < n; i++) av_push(names, wt_text_copy(aTHX_ AvARRAY(keys)[i]));
 	} else if (xlsx) {
 		names = (AV*)sv_2mortal((SV*)newAV());
-		av_push(names, xlsx_sheet_sv ? newSVsv(xlsx_sheet_sv) : newSVpvs("Sheet1"));
+		av_push(names, xlsx_sheet_sv ? wt_text_copy(aTHX_ xlsx_sheet_sv) : newSVpvs("Sheet1"));
 	}
 	if (names) {
 		for (SSize_t i = 0; i <= av_len(names); i++) {
@@ -40066,8 +40274,10 @@ PPCODE:
 	if (book) {
 		for (size_t i = 0; i < n_frames; i++) {
 			SV *name = AvARRAY(names)[i];
-			HE *he = hv_fetch_ent((HV*)data_ref, name, 0, 0);
-			SV *v = frame_untied(aTHX_ wt_got(aTHX_ HeVAL(he)), 0); // a key just read from the hash: it is there
+			HE *he = hv_fetch_ent((HV*)data_ref, AvARRAY(keys)[i], 0, 0); // NULL when an earlier sheet's FETCH deleted the key
+			SV *v = he ? frame_untied(aTHX_ wt_got(aTHX_ HeVAL(he)), 0) : NULL;
+			if (!v || !SvROK(v) || (SvTYPE(SvRV(v)) != SVt_PVHV && SvTYPE(SvRV(v)) != SVt_PVAV))
+				croak("write_table: sheet '%" SVf "': the data frame changed while it was being written\n", SVfARG(name));
 			/*Held: a cell's FETCH on an earlier sheet could delete this one
 			from the hash and free it before its turn.*/
 			frames[i].data_ref = SvREFCNT_inc_simple_NN(SvRV(v));
@@ -40128,10 +40338,10 @@ PPCODE:
 			AV *ca = (AV*)SvRV(xlsx_comment);
 			for (SSize_t i = 0; i <= av_len(ca); i++) {
 				SV **c = av_fetch(ca, i, 0);
-				if (c && *c && SvOK(wt_got(aTHX_ *c))) { SV_CATLIT(prov, "\n"); sv_catsv_nomg(prov, *c); }
+				if (c && *c && SvOK(wt_got(aTHX_ *c))) { SV_CATLIT(prov, "\n"); sv_catsv(prov, sv_2mortal(wt_text_copy(aTHX_ *c))); }
 			}
 		} else if (comment_kind == 1) {
-			SV_CATLIT(prov, "\n"); sv_catsv(prov, xlsx_comment);
+			SV_CATLIT(prov, "\n"); sv_catsv(prov, sv_2mortal(wt_text_copy(aTHX_ xlsx_comment)));
 		}
 		wt_xlsx_begin(aTHX_ &X, fhp, tg, file, names, prov, author);
 		S.xlsx = &X;
@@ -40250,12 +40460,14 @@ PPCODE:
 	XSRETURN_EMPTY;
 }
 
-SV* _parse_csv_file(char* file, const char* sep_str, const char* comment_str, SV* callback = &PL_sv_undef, SV* plan_sv = &PL_sv_undef, bool quote = TRUE, bool bare_comment = FALSE, SV* sep_rx = &PL_sv_undef, bool sep_ws = FALSE, SV* fh_sv = &PL_sv_undef, bool cr_eol = FALSE, SV* skip_sv = &PL_sv_undef, bool peek = FALSE)
+SV* _parse_csv_file(char* file, SV* sep_sv, SV* comment_sv, SV* callback = &PL_sv_undef, SV* plan_sv = &PL_sv_undef, bool quote = TRUE, bool bare_comment = FALSE, SV* sep_rx = &PL_sv_undef, bool sep_ws = FALSE, SV* fh_sv = &PL_sv_undef, bool cr_eol = FALSE, SV* skip_sv = &PL_sv_undef, bool offer = FALSE)
 PREINIT:
 	rowskip *sk = NULL; //read_table's skiprows, freed with the scope; NULL = none
 	UV rowix = 0; //rows begun so far: the index the next row's first line asks skiprows about
 	bool skip_q = FALSE; //the row being left out has a quoted field running on to the next line
-	SV *peeked = NULL; //peek: the first line of the first row kept, the return value
+	size_t skip_line = 0; //the line that field began on
+	bool lead = TRUE; //no row has been read yet but ones that start with the comment marker
+	bool lead_row = FALSE; //the line being read is such a row
 	PerlIO *fp; //not restrict: with fh_sv it is the caller's handle, perl-managed
 	AV *data = NULL;
 	SV *field = NULL;
@@ -40263,10 +40475,11 @@ PREINIT:
 	SV *rs_nl = NULL;
 	HV *plan_hv = NULL;
 	csv_plan *plan = NULL;
-	bool in_quotes = FALSE, post_quote = FALSE, use_cb = 0;
+	bool in_quotes = FALSE, use_cb = 0;
 	bool first_line = 1; //a byte-order mark can only be on the first line
 	bool layered = 0; //fp is the caller's handle, read through a PerlIO::via layer: see the sv_gets() below
-	size_t sep_len, comment_len;
+	const char *sep_str, *comment_str; //SVs' own strings, not restrict; a NUL in one is a character like any other
+	STRLEN sep_len, comment_len;
 	size_t lineno = 0; //physical lines read so far, for the messages
 	size_t q_line = 0; //the line the open quoted field began on
 	bool q_mid = 0; //that quote came after text in its field
@@ -40310,8 +40523,10 @@ as pandas reads sep=r"\s+": leading and trailing whitespace make no field.*/
 		ws_c    = sep_ws && !rx_utf8 && S_rx_space_is_isspace(aTHX_ rx);
 		rx_chars = !rx_utf8 && S_rx_reads_chars(aTHX_ rx);
 	}
-	sep_len = (sep_str && !rx) ? strlen(sep_str) : 0;
-	comment_len = comment_str ? strlen(comment_str) : 0;
+	sep_str = SvPV_const(sep_sv, sep_len);
+	if (rx)
+		sep_len = 0;
+	comment_str = SvPV_const(comment_sv, comment_len);
 	sep0 = sep_len ? sep_str[0] : 0;
 /*The literal scan stops at a CR, at a '"' when quoting is on, and at the first
 byte of the separator, and nowhere else.  One table lookup per byte replaces
@@ -40409,13 +40624,14 @@ may change it.*/
 		len  = SvCUR(line_sv);
 /*The line end stays in the buffer, past len, so that a line ending inside a
 quote can hand its own bytes on to the field below.*/
-		const char *eol = line + len; //the line end that was cut off: "\n", "\r\n", "\r" or none
-		if (len && line[len-1] == (cr_eol ? '\r' : '\n')) {
+		if (len && line[len-1] == (cr_eol ? '\r' : '\n'))
 			len--;
-			if (!cr_eol && len && line[len-1] == '\r')
-				len--;
-			eol = line + len;
-		}
+/*Every CR before the LF, not only one: a CR LF file written through a text-mode
+handle on Windows has CR CR LF.  Up to 0.3509 the CR left over made a blank line
+a row of one empty field and "#" CR CR LF no comment.*/
+		while (!cr_eol && len && line[len-1] == '\r')
+			len--;
+		const char *eol = line + len; //the line end that was cut off: "\n", "\r\n", "\r" or none
 /*A UTF-8 byte-order mark is not part of the first field.  Excel's "CSV UTF-8"
 export writes one, and without this the first column came back named
 "\xEF\xBB\xBFid".  pandas drops it too (tests/io/parser/test_encoding.py,
@@ -40433,31 +40649,11 @@ comment line is one too (pandas 3.0.4, tests/io/parser/test_skiprows.py,
 test_skip_row_with_newline and test_skip_rows_blank).  So a row is asked about
 at its first line, and a line inside a quoted field goes with the row it
 belongs to, kept or left out.  A row left out is not parsed, and so cannot
-fail: S_skip_line_quoted() reads only where its quoted fields run to.  peek is
-read_table's look at the first line of the first row kept, which may
-be a commented-out header that the parse below would drop as a comment; the
-read stops there, and the line is returned.*/
-		if (skip_q || (!in_quotes && (sk || peek))) {
-			if (!skip_q && !S_row_skipped(aTHX_ sk, rowix++)) {
-				if (peek) {
-					peeked = newSVpvn(line, len);
-					break;
-				}
-			} else {
-				bool rx_ok = TRUE; //the regex may be matched against this line
-				bool sk_utf8 = rx_utf8; //...as UTF-8; the parse's line_utf8, below
-				if (rx_utf8)
-					rx_ok = cBOOL(is_utf8_string((const U8*)line, (STRLEN)len));
-				else if (rx_chars) {
-					size_t h = 0; //the first byte >= 0x80
-					while (h < len && !((U8)line[h] & 0x80))
-						h++;
-					sk_utf8 = h < len && is_utf8_string((const U8*)line + h, (STRLEN)(len - h));
-				}
-				skip_q = quote && S_skip_line_quoted(aTHX_ line, len, skip_q, sep_str, sep_len,
-					rx, line_sv, rx_ok, sk_utf8, sep_ws);
-				continue;
-			}
+fail: S_skip_line_quoted() reads only where its quoted fields run to.*/
+		if (skip_q || (sk && !in_quotes && S_row_skipped(aTHX_ sk, rowix++))) {
+			skip_q = quote && S_skip_line_quoted(aTHX_ line, len, skip_q, sep_str, sep_len,
+				rx, line_sv, rx_utf8, rx_chars, sep_ws, &skip_line, lineno);
+			continue;
 		}
 /*A UTF-8 sep pattern reads the line as UTF-8, and the regex engine does not
 check what it is told is UTF-8: bytes that are not would be read past or
@@ -40485,9 +40681,11 @@ the cells are the line's own bytes, as every cell is.*/
 		bool trail = 0; //read after the loop: the line ended on a separator
 		size_t stop = 0; //regex sep: the next '"' or CR at or after i
 		bool have_stop = 0; //stop has been looked for on this line
+		bool q_on = quote; //a '"' on this line quotes
+		lead_row = FALSE;
 		if (!in_quotes) {
 			size_t k = 0;
-			while (k < len && (line[k] == ' ' || line[k] == '\t'))
+			while (k < len && (line[k] == ' ' || line[k] == '\t' || line[k] == '\r')) //a stray CR is dropped
 				k++;
 /*A line of blanks is skipped only when none of its blanks is a separator.  A
 tab-separated "\t" is a row of two empty fields, which R 4.6.1's read.table and
@@ -40507,12 +40705,27 @@ whitespace there make no field at all.*/
  (marker hugging content) is treated as content so a "#"-prefixed
  header survives to read_table for stripping.  read_table sets
  bare_comment when the file has no header to rescue (header => 0), and
- then any line starting with the marker is a comment, as in R.*/
+ then any line starting with the marker is a comment, as in R.
+ "# id,val" may be a commented-out header as well, so with offer a comment
+ line before the first row is shown to the callback.*/
 			if (comment_len && len >= comment_len
-					&& memcmp(line, comment_str, comment_len) == 0
-					&& (bare_comment || len == comment_len
-						|| line[comment_len] == 0x20 || line[comment_len] == 0x09))
-				continue;
+					&& memcmp(line, comment_str, comment_len) == 0) {
+				if (bare_comment || len == comment_len
+						|| line[comment_len] == 0x20 || line[comment_len] == 0x09) {
+					if (offer && lead && use_cb && len > comment_len)
+						S_emit_comment(aTHX_ callback, line, len);
+					continue;
+				}
+/*Before the header such a line is a comment or a commented-out header, and an
+odd number of '"' in it is prose or a VCF's Description="5" end">, not a quoted
+field that runs on to the next line, so its '"' are read as text.*/
+				if (lead) {
+					lead_row = TRUE;
+					for (size_t c = comment_len; quote && c < len; c++)
+						if (line[c] == '"')
+							q_on = !q_on;
+				}
+			}
 /*qr/\s+/ is whitespace-delimited: leading whitespace is not a separator, so
 it is stepped over rather than cut, as $line =~ s/\A\s+// would.  isSPACE()
 is that \s on a byte string, except that before 5.18 it steps over a leading
@@ -40532,6 +40745,8 @@ line cost an ASCII file read with qr/\s+/u 4%.*/
 					i0 = me;
 			}
 		}
+		if (quote) //the byte is still a stop when it is the separator's first
+			stop_at['"'] = q_on || (sep_len && sep0 == '"');
 		for (size_t i = i0; i < len; ) {
 			if (in_quotes) {
 				//a dropped field's quoted text is scanned for its end but not kept
@@ -40554,7 +40769,6 @@ line cost an ASCII file read with qr/\s+/u 4%.*/
 					i += 2;
 				} else {
 					in_quotes = 0;
-					post_quote = 1;
 					i += 1;
 				}
 				trail = 0;
@@ -40569,7 +40783,7 @@ read as an aoa, against 0.19 s for the same file with sep => ' '; this reads it
 in 0.18 s, and an aoh in 0.24 s rather than 0.41 s (best of five, one process
 each).  t/read_table.ws_sep.t pins it to the regex branch's answers.*/
 				size_t j = i; //the first byte the regex branch would stop at
-				while (j < len && !CSV_RX_SPACE((U8)line[j]) && !(line[j] == '"' && quote))
+				while (j < len && !CSV_RX_SPACE((U8)line[j]) && !(line[j] == '"' && q_on))
 					j++;
 				if (j == len) {
 					tail     = line + i; //the line's last field, pushed below
@@ -40579,21 +40793,20 @@ each).  t/read_table.ws_sep.t pins it to the regex branch's answers.*/
 				if (line[j] == '"' || line[j] == '\r') {
 					if (j > i)
 						sv_catpvn(field, line + i, j - i);
-					if (line[j] == '"' && !post_quote) {
+					if (line[j] == '"') {
 						in_quotes = 1;
 						q_line    = lineno;
 						q_mid     = !S_blank_run(SvPVX(field), SvCUR(field));
 						if (!q_mid && AvFILLp(plan->row) < 0)
 							first_q = 1;
 					}
-					i     = j + 1; //a quote after a closing quote, or a stray CR, is dropped
+					i     = j + 1; //a stray CR is dropped
 					trail = 0;
 				} else {
 					size_t me = j + 1; //one past the run of blanks
 					while (me < len && CSV_RX_SPACE((U8)line[me]))
 						me++;
 					S_push_cell(aTHX_ plan, field, line + i, j - i);
-					post_quote = 0;
 					i     = me;
 					trail = (i == len);
 				}
@@ -40608,7 +40821,7 @@ the search resumes after it.*/
 				if (!have_stop || stop < i) {
 					stop = i;
 					while (stop < len
-							&& !((line[stop] == '"' && quote) || line[stop] == '\r'))
+							&& !((line[stop] == '"' && q_on) || line[stop] == '\r'))
 						stop++;
 					have_stop = 1;
 				}
@@ -40619,20 +40832,19 @@ the search resumes after it.*/
 						      "string at %s line %" UVuf "; it must match at least "
 						      "one character\n", SVfARG(sep_rx), file, (UV)lineno);
 					S_push_cell(aTHX_ plan, field, line + i, ms - i);
-					post_quote = 0;
 					i     = me;
 					trail = (i == len);
 				} else if (stop < len) {
 					if (stop > i)
 						sv_catpvn(field, line + i, stop - i);
-					if (line[stop] == '"' && !post_quote) {
+					if (line[stop] == '"') {
 						in_quotes = 1;
 						q_line    = lineno;
 						q_mid     = !S_blank_run(SvPVX(field), SvCUR(field));
 						if (!q_mid && AvFILLp(plan->row) < 0)
 							first_q = 1;
 					}
-					i     = stop + 1; //a quote after a closing quote, or a stray CR, is dropped
+					i     = stop + 1; //a stray CR is dropped
 					trail = 0;
 				} else {
 					tail     = line + i; //the line's last field, pushed below
@@ -40644,7 +40856,7 @@ the search resumes after it.*/
 				for (;;) {
 					while (i < len && !stop_at[(unsigned char)line[i]])
 						i++;
-					if (i >= len || line[i] == '\r' || (line[i] == '"' && quote))
+					if (i >= len || line[i] == '\r' || (line[i] == '"' && q_on))
 						break;
 					if ((len - i) >= sep_len
 							&& (sep_len == 1 || memcmp(line + i, sep_str, sep_len) == 0))
@@ -40656,20 +40868,19 @@ the search resumes after it.*/
 					tail_len = i - start;
 					break;
 				}
-				if ((line[i] == '"' && quote) || line[i] == '\r') { //a '"' sep under quote => '' is a sep
+				if ((line[i] == '"' && q_on) || line[i] == '\r') { //a '"' sep under quote => '' is a sep
 					if (i > start)
 						sv_catpvn(field, line + start, i - start);
-					if (line[i] == '"' && !post_quote) {
+					if (line[i] == '"') {
 						in_quotes = 1;
 						q_line    = lineno;
 						q_mid     = !S_blank_run(SvPVX(field), SvCUR(field));
 						if (!q_mid && AvFILLp(plan->row) < 0)
 							first_q = 1;
 					}
-					i++; //a quote after a closing quote, or a stray CR, is dropped
+					i++; //a stray CR is dropped
 				} else {
 					S_push_cell(aTHX_ plan, field, line + start, i - start);
-					post_quote = 0;
 					i += sep_len;
 				}
 			}
@@ -40687,7 +40898,7 @@ file ending inside the quote gets no line end it did not have.*/
 				span_mid  = q_mid;
 			}
 		} else {
-			post_quote = 0;
+			lead = lead && lead_row;
 			if (!(sep_ws && trail)) //trailing whitespace is not a separator either
 				S_push_cell(aTHX_ plan, field, tail, tail_len);
 			if (plan->active) {
@@ -40733,36 +40944,61 @@ it would not be the function $! calls.  It is given only when the read that
 ended the loop left one in errno: the error flag can have been set by an
 earlier read, and errno is not defined to say anything after a call that did
 not fail, so up to 0.3213 a stale value could be reported as the cause.*/
-	if (peek) { //a read error, or a quote left open, is the parse's to report
-		LEAVE;
-		RETVAL = peeked ? peeked : newSV(0);
-	} else {
-		if (PerlIO_error(fp)) {
-			if (read_errno)
-				croak("Error reading file '%s': %" SVf, file,
-				      SVfARG(wt_errno_text(aTHX_ read_errno)));
-			croak("Error reading file '%s'", file);
-		}
+	if (PerlIO_error(fp)) {
+		if (read_errno)
+			croak("Error reading file '%s': %" SVf, file,
+			      SVfARG(wt_errno_text(aTHX_ read_errno)));
+		croak("Error reading file '%s'", file);
+	}
 /*R's scan() warns "EOF within quoted string" here (src/main/scan.c, R 4.6.1)
 and keeps what it read; pandas' C engine raises "EOF inside string starting at
 row N".  This keeps the row, as R does, but says where the quote opened: up to
 0.320 it said nothing, and everything after one stray '"' came back as a single
 cell.*/
-		if (in_quotes) {
-			warn("read_table: end of file inside a quoted field in %s: %" SVf "\n",
-			     file, SVfARG(S_quote_note(aTHX_ q_line, q_mid, 0)));
-			S_push_cell(aTHX_ plan, field, "", 0);
-			if (plan->active) {
-				plan->span_line = q_line;
-				plan->span_mid  = q_mid;
-				plan->span_to   = 0;
-				S_fast_row(aTHX_ plan, &plan->row);
-			} else
-				S_emit_row(aTHX_ &plan->row, use_cb, callback, data, q_line, q_mid, 0, first_q);
+	if (in_quotes) {
+		warn("read_table: end of file inside a quoted field in %s: %" SVf "\n",
+		     file, SVfARG(S_quote_note(aTHX_ q_line, q_mid, 0)));
+		S_push_cell(aTHX_ plan, field, "", 0);
+		if (plan->active) {
+			plan->span_line = q_line;
+			plan->span_mid  = q_mid;
+			plan->span_to   = 0;
+			S_fast_row(aTHX_ plan, &plan->row);
+		} else
+			S_emit_row(aTHX_ &plan->row, use_cb, callback, data, q_line, q_mid, 0, first_q);
+	}
+	if (skip_q) //a row skiprows leaves out took the rest of the file with it
+		warn("read_table: end of file inside a quoted field in %s, in a row that "
+		     "'skiprows' leaves out: %" SVf "\n",
+		     file, SVfARG(S_quote_note(aTHX_ skip_line, FALSE, 0)));
+	S_plan_report(aTHX_ plan, plan_hv);
+	LEAVE;
+	RETVAL = use_cb ? newSV(0) : newRV_inc((SV*)data);
+OUTPUT:
+	RETVAL
+
+bool _skip_line_open(SV* line_in, bool open, SV* sep_sv, SV* sep_rx = &PL_sv_undef, bool sep_ws = FALSE)
+CODE:
+/*Does a line of a row skiprows leaves out end inside a quoted field, so that the
+next line goes with it?  The parser's own answer, for _eol_is_cr() in LikeR.pm,
+which has to follow such rows before the line ends are known.*/
+	{
+		SV *line_sv = sv_2mortal(newSVpvn("", 0)); //a copy: the regex search sets its UTF-8 flag
+		STRLEN len, sep_len;
+		const char *restrict src = SvPV_const(line_in, len);
+		const char *sep_str;
+		size_t q_line = 0; //only the parse reports it
+		REGEXP *rx = NULL;
+		sv_setpvn(line_sv, src, len);
+		if (SvOK(sep_rx)) {
+			rx = SvRX(sep_rx);
+			if (!rx)
+				croak("_skip_line_open: sep_rx must be a qr// regex");
 		}
-		S_plan_report(aTHX_ plan, plan_hv);
-		LEAVE;
-		RETVAL = use_cb ? newSV(0) : newRV_inc((SV*)data);
+		sep_str = SvPV_const(sep_sv, sep_len);
+		RETVAL = S_skip_line_quoted(aTHX_ SvPVX(line_sv), (size_t)len, open, sep_str,
+			rx ? 0 : (size_t)sep_len, rx, line_sv, rx && cBOOL(RX_UTF8(rx)),
+			rx && !RX_UTF8(rx) && S_rx_reads_chars(aTHX_ rx), sep_ws, &q_line, 1);
 	}
 OUTPUT:
 	RETVAL
@@ -42184,6 +42420,37 @@ SV *glm(...)
 					NV wtdmu = intercept_model ? swy / sw
 					         : glm_linkinv(fam, OFF ? OFF[i] : 0.0);
 					null_dev += w0 * glm_unit_dev(fam, Y[i], wtdmu, theta);
+				}
+			}
+			/*A fit nests its null model, so at the minimum its deviance is no larger.
+			One that is has not reached the minimum: a kept column that is all but
+			collinear, whose coefficient is so large that X beta is rounding error,
+			or iterations that ended too early.  R says nothing about either.
+
+			The slack is what a sound fit can miss the null model by: ten times the
+			convergence test's own epsilon * (0.1 + deviance), and for gaussian,
+			which does not iterate, that share of the null deviance and the
+			rounding of the squared response, NV_EPSILON * y'Wy.  A constant
+			response has a null deviance of 0 and needs the absolute parts.*/
+			{
+				NV slack = 10.0 * epsilon * null_dev;
+				if (fam == GLM_GAUSSIAN) {
+					for (i = 0; i < valid_n; i++)
+						slack += NV_EPSILON * (PW ? PW[i] : 1.0) * (Y[i] * Y[i] + (OFF ? OFF[i] * OFF[i] : 0.0));
+				} else {
+					slack += epsilon; // 10 * epsilon * 0.1
+				}
+				if (deviance > null_dev + slack) { // FALSE for a NaN
+					SV *digits = sv_2mortal(newSViv(4));
+					SV *dev_sv = sv_newmortal(), *null_sv = sv_newmortal();
+					sv_set_nv_even(aTHX_ dev_sv, 'g', digits, deviance);
+					sv_set_nv_even(aTHX_ null_sv, 'g', digits, null_dev);
+					warn("glm: the deviance (%s) is larger than the null deviance (%s), so this fit is "
+					     "worse than one with no predictors and its coefficients are not usable; %s",
+					     SvPV_nolen(dev_sv), SvPV_nolen(null_sv),
+					     g.converged ? "columns that are all but collinear cause this: center or rescale "
+					                   "the predictors, or drop a term"
+					                 : "the iterations did not converge");
 				}
 			}
  //AIC: family$aic(y, n, mu, wt, dev) + 2 * rank

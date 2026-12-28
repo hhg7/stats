@@ -146,6 +146,10 @@ SKIP: {
 	is(view($d, size => 0, to => $pty), $s, "and so is one given as 'to'");
 	is(view($d, size => 0, to => $pty, return_only => 0), $s, 'return_only => 0 is no return_only');
 	is(view($d, size => 0, to => $pty, color => 0), plain($d), 'unless color => 0');
+	# Closed here, because perl warns when an implicit close fails, which is
+	# fatal above.  On Haiku closing the terminal gave "Bad file descriptor"
+	# (0.3509), after all seven had passed.
+	close $pty;
 }
 
 # The display width of a character: two columns inside these ranges, one on
