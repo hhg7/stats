@@ -9581,22 +9581,27 @@ static const char *tex_greek_macro(UV cp) {
 }
 
 /*What one ASCII byte of cell text becomes in LaTeX, or NULL to keep it as it
-is.  # _ % & gain a leading backslash.  < and > print as an upside-down ! and
+is.  # _ % & $ gain a leading backslash.  < and > print as an upside-down ! and
 ? in LaTeX's default OT1 font encoding, so they become \textless{} and
 \textgreater{}: a cell "p<0.05" came out as "p" followed by an inverted
 exclamation mark.
 
 That is the whole of the documented escaping, and the rest of LaTeX's specials
-are left alone on purpose: \ $ { } ^ ~ pass through, so that a cell can carry
-LaTeX of its own -- inline math such as $p^2$, a macro such as \textit{x},
+are left alone on purpose: \ { } ^ ~ pass through, so that a cell can carry
+LaTeX of its own -- inline math such as \(p^2\), a macro such as \textit{x},
 an \includesvg{} figure -- which escaping them would make impossible.  A cell
-that means them literally writes them escaped, as \$ or \{.*/
+that means them literally writes them escaped, as \{.
+
+$ passed through too up to 0.3509, for math written $p^2$.  A cell with one
+dollar sign, such as a price, then stopped LaTeX with "Missing $ inserted", and
+one with two was set as math without an error.*/
 static const char *tex_ascii_rep(char c) {
 	switch (c) {
 	case '#': return "\\#";
 	case '_': return "\\_";
 	case '%': return "\\%";
 	case '&': return "\\&";
+	case '$': return "\\$";
 	case '<': return "\\textless{}";
 	case '>': return "\\textgreater{}";
 	default:  return NULL;
@@ -9609,7 +9614,14 @@ textgreek macros (e.g. U+0394 Greek Delta -> \textDelta{}; the trailing {}
 keeps a following letter from being swallowed into the control word). With
 do_format set, a numeric cell is first rendered with %.4g (mirrors the
 original 'format' option), a tie rounded to even and the exponent given two
-digits everywhere by sv_set_nv_even().  The cell is len bytes and may hold a NUL, which passes
+digits everywhere by sv_set_nv_even().
+
+A $ that the cell has already escaped, as \$, is kept: the documentation up to
+0.3509 told the caller to write it so, and a second backslash would make it \\$,
+a line break and the start of math.  In \\$ the backslashes are a line break of
+the cell's own, so that $ is escaped.
+
+The cell is len bytes and may hold a NUL, which passes
 through like any other byte; what is kept is copied a run at a time.*/
 static void tex_escape_sv(pTHX_ SV *out, const char *s, STRLEN len, bool is_utf8, bool do_format){
 	sv_setpvs(out, "");
@@ -9625,12 +9637,13 @@ static void tex_escape_sv(pTHX_ SV *out, const char *s, STRLEN len, bool is_utf8
 	}
 	if (tex_is_includesvg(s, len)) { sv_catpvn(out, s, len); return; }
 	STRLEN start = 0; // the first byte not yet copied
+	bool after_bs = FALSE; // an odd number of backslashes ends just before i
 	for (STRLEN i = 0; i < len; ) {
 		const U8 c = (U8)s[i];
 		STRLEN clen = 1; // bytes of the character at i
 		const char *rep;
 		bool greek = 0;
-		if (c < 0x80) rep = tex_ascii_rep((char)c);
+		if (c < 0x80) rep = (c == '$' && after_bs) ? NULL : tex_ascii_rep((char)c);
 		else if (is_utf8) {
 /* A multi-byte character is decoded so a Greek letter can be remapped.
  utf8n_to_uvchr (not the _buf form) keeps this on 5.10.*/
@@ -9640,6 +9653,7 @@ static void tex_escape_sv(pTHX_ SV *out, const char *s, STRLEN len, bool is_utf8
 			greek = 1;
 		}
 		else rep = NULL;
+		after_bs = c == '\\' && !after_bs;
 		if (!rep) { i += clen; continue; }
 		if (i > start) sv_catpvn(out, s + start, i - start);
 		sv_catpv(out, rep);
@@ -17702,6 +17716,11 @@ its own.  See S_cell_shared().*/
 #define CSV_SEEN_KEEP   16 //hits in a window below which the field is passed by: 1 in 16
 #define CSV_SEEN_REST   4096 //cells passed by before the field is probed again
 #define CLS_AUTO 3 //the colClasses code of a field with no class, see S_text_is_iv(); 0, 1 and 2 are at csv_plan's cls
+#define CLS_DATE 4 //'date' in a text file or an .ods: an ISO date, see S_date_text()
+#define CLS_DATE1900 5 //'date' in an .xlsx: an ISO date, or a serial number counted from 1900
+#define CLS_DATE1904 6 //the same in a workbook whose serial numbers count from 1904
+#define CLS_LAST CLS_DATE1904 //the largest code there is
+#define CLS_DATE_ROOM 32 //bytes for the longest date S_date_write() makes, the 29 of 9999-12-31T23:59:59.999999999
 typedef struct {
 	SV    *seen[CSV_SEEN_SLOTS]; //OWNED references; NULL = nothing remembered there
 	size_t rest; //cells of this field still to pass by unprobed; 0 = probing
@@ -17735,7 +17754,7 @@ typedef struct {
 	size_t  nflt; //0 = no filter, and S_fast_row() moves the cells as they are
 	SSize_t *fj; //per field: its output column; -1 = none reads it (a later field repeats its name, or drop_cols leaves it out)
 	GP *def_gp; //filter path: *_'s GP when %_ was aliased, see S_flt_restore_defhv()
-	unsigned char *cls; //colClasses, per field: 0 = character, kept as its text, 1 = numeric, 2 = integer, 3 = not declared, see S_text_is_iv(); NULL = every field is 0
+	unsigned char *cls; //colClasses, per field: 0 = character, kept as its text, 1 = numeric, 2 = integer, 3 = not declared, see S_text_is_iv(), 4 to 6 = date, see CLS_DATE; NULL = every field is 0
 	SV **fname; //with cls: each field's header name, borrowed from the plan's 'hdr'
 	HV *def_hv; //and the %_ it held then, OWNED until put back; NULL = none
 	short int mode; // 0 = aoh, 1 = hoa, 2 = hoh, 3 = aoa
@@ -17961,8 +17980,8 @@ static void S_plan_init(pTHX_ csv_plan *restrict p, HV *restrict h){
 			for (size_t f = 0; f < p->ncol; f++) {
 				SV **c = av_fetch(ca, (SSize_t)f, 0), **n = av_fetch(ha, (SSize_t)f, 0);
 				const IV code = (c && *c) ? SvIV(*c) : -1;
-				if (code < 0 || code > CLS_AUTO || !n || !*n)
-					croak("_parse_csv_file: plan 'cls' entry %" UVuf " is not 0, 1, 2 or 3", (UV)f);
+				if (code < 0 || code > CLS_LAST || !n || !*n)
+					croak("_parse_csv_file: plan 'cls' entry %" UVuf " is not 0 to %d", (UV)f, CLS_LAST);
 				p->cls[f]   = (unsigned char)code;
 				p->fname[f] = *n;
 			}
@@ -18102,13 +18121,188 @@ PERL_STATIC_INLINE bool S_text_is_iv(const char *restrict s, STRLEN n, IV *restr
 	return TRUE;
 }
 
+//The low 'width' decimal digits of v at p; returns one past them.
+static char *S_put_digits(char *p, uint32_t v, unsigned short int width){ //not restrict: the return value points into p
+	for (unsigned short int k = width; k-- > 0; v /= 10)
+		p[k] = (char)('0' + v % 10);
+	return p + width;
+}
+
+/*A date as read_table stores one: YYYY-MM-DD, and where there is a time of day
+THH:MM:SS after it, with the nfrac digits of a fraction of a second at frac, less
+their trailing zeros.  Midnight is no time of day: 2015-01-01T00:00:00, which an
+.ods holds for a cell showing 2015-01-01, is 2015-01-01.  buf has room for
+CLS_DATE_ROOM bytes, and nfrac is at most 9.  Returns the length; no NUL is
+written.*/
+static STRLEN S_date_write(char *restrict buf, uint32_t y, uint32_t m, uint32_t d,
+	uint32_t secs, const char *restrict frac, size_t nfrac){
+	char *p = S_put_digits(buf, y, 4); //not restrict: it walks buf
+	*p++ = '-';
+	p = S_put_digits(p, m, 2);
+	*p++ = '-';
+	p = S_put_digits(p, d, 2);
+	while (nfrac && frac[nfrac - 1] == '0') nfrac--;
+	if (secs || nfrac) {
+		*p++ = 'T';
+		p = S_put_digits(p, secs / 3600, 2);
+		*p++ = ':';
+		p = S_put_digits(p, secs / 60 % 60, 2);
+		*p++ = ':';
+		p = S_put_digits(p, secs % 60, 2);
+		if (nfrac) {
+			*p++ = '.';
+			Copy(frac, p, nfrac, char);
+			p += nfrac;
+		}
+	}
+	return (STRLEN)(p - buf);
+}
+
+/*An .xlsx's date, the number of days since the start of 1900, or of 1904 where
+the workbook says date1904, with the time of day as the fraction.  Returns
+S_date_write()'s length, or 0 for a number that is no date.
+
+Excel gives 1900 a February 29th it did not have, as serial 60, so 1 to 59 are
+one day later than counting back from 61, 1900-03-01, would make them, and 60
+is no date.  A number below 1 in the 1900 system is a time of day alone, and
+serial 0 of 1904 is 1904-01-01.  The last date is 9999-12-31, Excel's and this
+format's.  The time is rounded to a millisecond, as openpyxl 3.1.5's
+from_excel() rounds it: a double holds a present-day serial to about a
+microsecond, so 02:45:56.1 comes back with noise after the third decimal.*/
+static STRLEN S_date_serial(NV x, bool from1904, char *restrict buf){
+	const uint32_t lim = from1904 ? 2957004 : 2958466; //serial of 10000-01-01
+	char frac[3];
+	uint32_t day, ms;
+	if (!(x >= (from1904 ? 0 : 1) && x < (NV)lim)) //written so that a NaN is refused
+		return 0;
+	day = (uint32_t)x;
+	ms  = (uint32_t)((x - (NV)day) * 86400000 + (NV)0.5);
+	if (ms == 86400000) { //rounded up to midnight
+		ms = 0;
+		day++;
+	}
+	if (day == lim || (!from1904 && day == 60))
+		return 0;
+	if (!from1904 && day < 60)
+		day++;
+	S_put_digits(frac, ms % 1000, 3);
+	{
+/*Days to a calendar date: Howard Hinnant's civil_from_days(),
+https://howardhinnant.github.io/date_algorithms.html, for days since 0000-03-01,
+which are never negative here.  1970-01-01 is day 719468 of that count, serial
+25569 of the 1900 system and 24107 of the 1904 one.*/
+		const uint32_t z   = day + (from1904 ? 719468 - 24107 : 719468 - 25569);
+		const uint32_t era = z / 146097; //400 years
+		const uint32_t doe = z % 146097; //day of the era
+		const uint32_t yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+		const uint32_t doy = doe - (365 * yoe + yoe / 4 - yoe / 100); //from March 1st
+		const uint32_t mp  = (5 * doy + 2) / 153; //0 = March
+		const uint32_t m   = mp < 10 ? mp + 3 : mp - 9;
+		return S_date_write(buf, yoe + era * 400 + (m <= 2), m,
+			doy - (153 * mp + 2) / 5 + 1, ms / 1000, frac, 3);
+	}
+}
+
+//1 or 2 digits, or exactly 2 with 'two', as a number no greater than hi; FALSE = not that.  *q moves past them.
+static bool S_date_part(const char **q, const char *e, bool two, uint32_t hi, uint32_t *restrict out){ //q, e: into one text
+	const char *p = *q;
+	uint32_t v = 0;
+	unsigned short int nd = 0;
+	for (; p < e && nd < 2 && *p >= '0' && *p <= '9'; p++, nd++)
+		v = v * 10 + (uint32_t)(*p - '0');
+	if (nd < (two ? 2 : 1) || v > hi)
+		return FALSE;
+	*q   = p;
+	*out = v;
+	return TRUE;
+}
+
+/*A date written as text.  R's read.table(colClasses = "Date") goes through
+as.Date(), whose tryFormats are "%Y-%m-%d" and "%Y/%m/%d" (R 4.6.1
+src/library/base/R/dates.R), and a month or a day may have one digit there too.
+A time of day may follow, after a 'T' or one blank: HH:MM, or HH:MM:SS with up to
+nine decimals.  Blanks either side are allowed, as around a number.
+
+It is stricter than as.Date() in three ways, each of which would store a wrong
+date without a word.  A year has four digits, where R reads "11/12/2026" as
+0011-12-20; nothing may follow the date but a time, where R drops the rest; and
+a time zone is refused.  11/15/2026 is refused as R refuses it, since which part
+is the month is a guess.*/
+static STRLEN S_date_iso(const char *s, STRLEN n, char *restrict buf){ //s: may be a PV perl shares
+	static const unsigned char len[] = { 31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
+	const char *e = s + n;
+	const char *frac = s;
+	size_t nfrac = 0;
+	uint32_t y = 0, m, d, hh = 0, mi = 0, ss = 0;
+	char sep;
+	while (s < e && isSPACE(*s)) s++;
+	while (e > s && isSPACE(e[-1])) e--;
+	if (e - s < 8) //2026-1-5
+		return 0;
+	for (unsigned short int k = 0; k < 4; k++, s++) {
+		if (*s < '0' || *s > '9')
+			return 0;
+		y = y * 10 + (uint32_t)(*s - '0');
+	}
+	sep = *s++;
+	if ((sep != '-' && sep != '/') || !S_date_part(&s, e, FALSE, 12, &m) || !m
+	    || s == e || *s++ != sep || !S_date_part(&s, e, FALSE, len[m - 1], &d) || !d)
+		return 0;
+	if (m == 2 && d == 29 && (y % 4 || (y % 100 == 0 && y % 400)))
+		return 0;
+	if (s < e) {
+		if (*s != 'T' && *s != ' ')
+			return 0;
+		s++;
+		if (!S_date_part(&s, e, FALSE, 23, &hh) || s == e || *s++ != ':'
+		    || !S_date_part(&s, e, TRUE, 59, &mi))
+			return 0;
+		if (s < e) {
+			if (*s++ != ':' || !S_date_part(&s, e, TRUE, 59, &ss))
+				return 0;
+			if (s < e) {
+				if (*s++ != '.')
+					return 0;
+				frac = s;
+				while (s < e && *s >= '0' && *s <= '9') s++;
+				nfrac = (size_t)(s - frac);
+				if (s != e || !nfrac || nfrac > 9)
+					return 0;
+			}
+		}
+	}
+	return S_date_write(buf, y, m, d, hh * 3600 + mi * 60 + ss, frac, nfrac);
+}
+
+static SV *S_class_text(pTHX_ const char *s, STRLEN n, unsigned char code, bool *restrict bad);
+
+/*colClasses 'date': the text of a field as the date it is, written to buf as
+S_date_write() writes one.  code is CLS_DATE, CLS_DATE1900 or CLS_DATE1904.  An
+.xlsx holds a date as a number, and only its cell format, which read_table does
+not read, tells it from any other, so in the last two a number is a serial
+number whatever the format says.  In a text file a number is no date.  Returns
+the length, or 0 for a text that is no date.*/
+static STRLEN S_date_text(pTHX_ const char *s, STRLEN n, unsigned char code, char *restrict buf){ //s: may be a PV perl shares
+	if (code != CLS_DATE) {
+		bool bad = FALSE;
+		SV *num = S_class_text(aTHX_ s, n, 1, &bad);
+		if (num) {
+			const NV x = SvNVX(num);
+			SvREFCNT_dec(num);
+			return S_date_serial(x, code == CLS_DATE1904, buf);
+		}
+	}
+	return S_date_iso(s, n, buf);
+}
+
 /*read_table's colClasses: a field's text as the number its column was declared
-to be.
+to be, or as its date.
 
 code 1 is R's "numeric" (and "double", "real"): an NV.  code 2 is "integer":
 an IV.  code 0, "character", is never asked about, and code 3, a field with no
 class, is S_text_is_iv()'s and is answered by S_class_value() and
-S_push_cell() without coming here.  Returns the new SV, or
+S_push_cell() without coming here.  codes 4 to 6, "date", are S_date_text()'s, and
+their SV is text.  Returns the new SV, or
 sets *bad and returns NULL when the text is not one.  A missing value never
 gets here: an empty field and an na_strings token are undef before it would.
 
@@ -18137,6 +18331,14 @@ static SV *S_class_text(pTHX_ const char *s, STRLEN n, unsigned char code, bool 
 	const char *const e = s + n;
 	const char *q = s;
 	bool neg = 0;
+	if (code >= CLS_DATE) {
+		char date[CLS_DATE_ROOM];
+		const STRLEN dn = S_date_text(aTHX_ s, n, code, date);
+		if (dn)
+			return newSVpvn(date, dn);
+		*bad = 1;
+		return NULL;
+	}
 	while (q < e && isSPACE(*q)) q++;
 	if (q < e && (*q == '+' || *q == '-')) {
 		neg = *q == '-';
@@ -18242,6 +18444,15 @@ static SV *S_class_value(pTHX_ SV *v, unsigned char code, bool *restrict bad){ /
 		return NULL;
 	}
 	if (!SvPOK(v) && (SvIOK(v) || SvNOK(v))) { //written back as a number
+		if (code >= CLS_DATE) {
+			char date[CLS_DATE_ROOM];
+			const STRLEN dn = code == CLS_DATE ? 0
+				: S_date_serial(SvNV_nomg(v), code == CLS_DATE1904, date);
+			if (dn)
+				return newSVpvn(date, dn);
+			*bad = 1;
+			return NULL;
+		}
 		if (code == 1)
 			return newSVnv(SvNV_nomg(v));
 		if (SvIOK(v) && !(SvIsUV(v) && SvUVX(v) > (UV)IV_MAX))
@@ -18263,7 +18474,8 @@ static void S_class_croak(pTHX_ const char *file, UV row, SV *name, UV field,
 	unsigned char code, SV *v){ //name, v: perl's
 	croak("read_table: colClasses makes column '%" SVf "' (field %" UVuf ") %s, "
 	      "but data row %" UVuf " of %s has '%" SVf "' there\n",
-	      SVfARG(name), field, code == 1 ? "numeric" : "integer", row, file, SVfARG(v));
+	      SVfARG(name), field, code == 1 ? "numeric" : code == 2 ? "integer" : "a date",
+	      row, file, SVfARG(v));
 }
 
 /*Convert *slot in place when field f has a class: the new SV replaces the old,
@@ -18529,16 +18741,27 @@ named the bad cell of a row whose real fault was its width.*/
 				if (!p->bad_f)
 					p->bad_f = f + 1;
 			}
-		} else if (code == CLS_AUTO && S_text_is_iv(s, len, &iv))
-			v = newSViv(iv);
-		else if (p->seen && f < p->n_seen && len <= (STRLEN)I32_MAX) { //f past the width: a ragged row, about to croak
-			if (p->seen[f].rest) {
-				p->seen[f].rest--;
-				v = newSVpvn(s, len);
+		} else {
+			char date[CLS_DATE_ROOM];
+			if (code >= CLS_DATE) { //not through S_class_text(), so that a repeated date shares its string below
+				const STRLEN dn = S_date_text(aTHX_ s, len, code, date);
+				if (dn) {
+					s   = date;
+					len = dn;
+				} else if (!p->bad_f) //refused, and kept as its text, as above
+					p->bad_f = f + 1;
+			}
+			if (code == CLS_AUTO && S_text_is_iv(s, len, &iv))
+				v = newSViv(iv);
+			else if (p->seen && f < p->n_seen && len <= (STRLEN)I32_MAX) { //f past the width: a ragged row, about to croak
+				if (p->seen[f].rest) {
+					p->seen[f].rest--;
+					v = newSVpvn(s, len);
+				} else
+					v = S_cell_shared(aTHX_ p, f, s, len);
 			} else
-				v = S_cell_shared(aTHX_ p, f, s, len);
-		} else
-			v = newSVpvn(s, len);
+				v = newSVpvn(s, len);
+		}
 	}
 	S_av_push_own(aTHX_ p->row, v);
 	if (built)
@@ -26190,7 +26413,7 @@ static void c_pnorm_both(double x, double *cum, double *ccum, int i_tail, bool l
 
 //Scalar normal CDF. lower_tail / log_p as in R's pnorm(). sigma < 0 -> NaN.
 static double c_pnorm(double x, double mu, double sigma, bool lower_tail, bool log_p) {
-	double pp, cp;
+	double pp, cp = 0.0;
 #define PN_D__0 (log_p ? -NV_INF : 0.0)
 #define PN_D__1 (log_p ? 0.0 : 1.0)
 #define PN_DT_0 (lower_tail ? PN_D__0 : PN_D__1)
@@ -41026,16 +41249,16 @@ OUTPUT:
 
  # read_table's colClasses, for the rows its perl closure stores: the same
  # S_class_value() the parser uses, so the two cannot drift apart.  code is 1
- # (numeric), 2 (integer) or 3 (no class: an integer's text becomes its IV, see
- # S_text_is_iv()); row, name and field are for the message.  Returns
+ # (numeric), 2 (integer), 3 (no class: an integer's text becomes its IV, see
+ # S_text_is_iv()) or 4 to 6 (date, see CLS_DATE); row, name and field are for the message.  Returns
  # the converted value, or a copy of v when there is nothing to convert.
 SV* _cell_class(SV* v, IV code, SV* file, UV row, SV* name, UV field)
 PREINIT:
 	bool bad = 0;
 	SV *nv;
 CODE:
-	if (code < 1 || code > CLS_AUTO)
-		croak("_cell_class: code %" IVdf " is not 1 (numeric), 2 (integer) or 3 (no class)", code);
+	if (code < 1 || code > CLS_LAST)
+		croak("_cell_class: code %" IVdf " is not 1 (numeric), 2 (integer), 3 (no class) or 4 to 6 (date)", code);
 	SvGETMAGIC(v);
 	nv = S_class_value(aTHX_ v, (unsigned char)code, &bad);
 	if (bad)

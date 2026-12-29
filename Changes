@@ -36,6 +36,19 @@ Revision history for Stats-LikeR
  - sep => undef and output_type => "aoa\n" died with perl's own
    "uninitialized" error. Both are now refused with the usage message.
 
+ [read_table(): dates, with colClasses => 'date']
+
+ - New class 'date' (or 'Date', as R spells it). An .xlsx holds a date as a
+   number of days, so a cell showing 11/15/26 was read as 46341, and as the
+   text '46341' with colClasses => 'character'. A column named a 'date' is
+   now stored as 2026-11-15, or 2026-11-15T13:30:00 with a time of day.
+   Workbooks that count from 1904 are read by their own setting.
+ - In text files and .ods files 'date' takes 2026-11-15 and 2026/11/15, the
+   formats R's as.Date() tries, and stores the first. Anything else in the
+   column is an error, 11/15/2026 included.
+ - What is read without the new class has not changed. New test:
+   t/read_table.date.R.openpyxl.t.
+
  [write_table(): corrupt files, tied data, LaTeX cells and names]
 
  A second mutation analysis (3,151 C and 160 Perl mutants), fuzzing under
@@ -63,6 +76,11 @@ Revision history for Stats-LikeR
    LaTeX, and one that starts with "*" lost it. {} now stands before it.
  - A blank line in a bold LaTeX cell or a header stopped LaTeX. It is now a
    single line break.
+ - A "$" in a LaTeX cell, header or row label is now written \$. It was left
+   alone so that a cell could hold math, and one price such as $5 stopped
+   LaTeX, while two in a row were set as math. A cell that holds math must
+   now write it \(p^2\) and not $p^2$. A cell that already says \$ is
+   written as it is. New test: t/write_table.tex.dollar.pandas.t.
  - sep => "\xa7" was written as the byte A7 in a file that is otherwise
    UTF-8. It is now written as UTF-8, and read_table() takes the same sep
    to mean the UTF-8 character in a UTF-8 file. A Latin-1 file is still

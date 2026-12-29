@@ -6810,7 +6810,7 @@ minimal example:
 | `na_values` | pandas' spelling of `na_strings` | `na_values => ['NA', 'N/A']` |
 | `undef_val` | `write_table`'s spelling of `na_strings`, so a round trip can use one name on both halves | `'undef_val' => 'NA'` |
 | `explode` | VCF only. `1` (the default): split each sample column into one column per `FORMAT` key, and return a hoh keyed by `CHROM:POS:REF:ALT`; `0`: the file's own columns. See [VCF files](#vcf-files) | `explode => 0` |
-| `colClasses` | R's: store the columns you name as numbers rather than text, which takes about a third of the memory, or as `character` to keep them text. A field that is plainly an integer is stored as one without being named. A hash by column name, a list by position, or one class for every column. See [numeric columns](#numeric-columns-colclasses) | `colClasses => { age => 'integer', bmi => 'numeric' }` |
+| `colClasses` | R's: how to store the columns you name: `numeric` (also `double`, `real`), `integer`, `character`, `date` (also `Date`), or `undef` for the default, which stores a field that is plainly an integer as one and any other as its text. A hash by column name, a list by position, or one class for every column. Each class is defined under [column classes](#column-classes-colclasses) | `colClasses => { age => 'integer', bmi => 'numeric', seen => 'date' }` |
 | `drop_cols` | columns to leave out of the table, by name: a column name, a `qr//` regex, or an array reference of either. A column with one of the names, or whose name matches one of the patterns, is never stored, which is what keeps the memory of a wide file down. See [leaving columns out](#leaving-columns-out-drop_cols) | `drop_cols => ['Entity Type Code', qr/^Provider License Number/]` |
 | `keep_cols` | the only columns to store, by name: a column name, a `qr//` regex, or an array reference of either, the counterpart of `drop_cols`. Kept columns stay in the file's order. See [keeping only some columns](#keeping-only-some-columns-keep_cols) | `keep_cols => ['NPI', qr/^Provider Business/]` |
 output types can be AOH (aoh), AOA (aoa), HOA (hoa), HOH (hoh)
@@ -7051,7 +7051,7 @@ with no options. Each sample's column is split ("exploded") into one column per
   - **Values are as written.** `0/1`, `34,7` and `73,0,1043` are returned as
     text: `AD`, `PL` and `INFO` are not split further. A value that is an
     integer, such as a `DP` of `12`, is stored as that integer, as in any
-    other read (see [numeric columns](#numeric-columns-colclasses));
+    other read (see [column classes](#column-classes-colclasses));
     `colClasses => 'character'` keeps every value as text. `.` is not
     missing unless you pass `'na_strings' => '.'`, which then applies to the
     split values as well as to whole fields.
@@ -7180,33 +7180,39 @@ test a column that is not kept, `colClasses` and field numbers counting the
 file's own fields, `qr//` meaning every column on every perl, and the refusal of
 an exploded VCF.
 
-### numeric columns (`colClasses`)
-A field is read as its text, with one exception: a field that is an integer
-written the way perl prints one (`42`, `-7`, `0`) is stored as that integer.
-On a 64-bit perl a short number held as text costs about 70 bytes, and held
-as a number about 24, so a column of ids or counts takes a third of the
-memory; a 300,000 x 6 CSV of counts read as a hoa went from 140 MB to 57 MB,
-and from 0.110 s to 0.061 s. Such a cell reads exactly as its text did: it
-prints as the bytes the file held, so `eq`, hash keys, regexes, `sort` and
-`write_table` see no difference. Only what looks at a scalar's type does: a
-JSON encoder writes `5` rather than `"5"`. Anything an integer would not
-print back as stays text: `007`, `+5`, `-0`, `5.0`, `1e3`, ` 5`, and a number
-too big for perl's integer.
+### column classes (`colClasses`)
+`colClasses` says how each column is stored, in R's spelling. These are all the
+classes there are; any other name, such as R's `logical` or `factor`, is an
+error before the file is read:
 
-`colClasses` says more, in R's spelling and R's meaning: name the columns
-that are numbers, and they are stored as numbers as the file is read; or name
-a column `character` to keep it as text whatever it holds.
+| class | what it means | stored as | fields it accepts |
+| --- | --- | --- | --- |
+| `numeric` | a number that may have a fraction | a floating-point number | a decimal number with an optional sign and exponent, or `Inf`, `Infinity` or `NaN` in any case; blanks either side are allowed |
+| `double` | another name for `numeric` | as `numeric` | as `numeric` |
+| `real` | another name for `numeric` | as `numeric` | as `numeric` |
+| `integer` | a whole number | an integer | an optional sign and digits, within perl's integer range; blanks before it are allowed, and nothing after it, so `4.0` and `1e3` are errors |
+| `character` | text, whatever it looks like | the field's text, unchanged; a date in an `.xlsx` is a number there, so this gives `46341` | anything |
+| `date` | a calendar date, with or without a time of day | text: `2026-11-15`, or `2026-11-15T13:30:00` with a time | `2026-11-15`, `2026/11/15` and `2026-1-5`, with or without a time; in an `.xlsx`, a serial number too |
+| `Date` | another name for `date`, as R spells it | as `date` | as `date` |
+| `undef` | no class: the default, and what a column you do not name gets | an integer when the field is written as perl prints one (`42`, `-7`, `0`), otherwise the field's text | anything |
 
-    my $d = read_table('cohort.csv', colClasses => { age => 'integer', bmi => 'numeric' });
-    my $d = read_table('cohort.csv', colClasses => [ 'character', 'integer', 'numeric' ]);
+The rules for a `date` are under [date columns](#date-columns-colclasses). What each
+class makes of the same field:
+
+| field | `undef` | `character` | `integer` | `numeric` | `date` |
+| --- | --- | --- | --- | --- | --- |
+| `42` | the integer 42 | the text `42` | 42 | 42 | error; day 42, `1900-02-11`, in an `.xlsx` |
+| `007` | the text `007` | the text `007` | 7 | 7 | error; `1900-01-07` in an `.xlsx` |
+| `4.0` | the text `4.0` | the text `4.0` | error | 4 | error; `1900-01-04` in an `.xlsx` |
+| `2026/1/5` | the text `2026/1/5` | the text `2026/1/5` | error | error | `2026-01-05` |
+| `TRUE` | the text `TRUE` | the text `TRUE` | error | error | error |
+| empty | `undef` | `undef` | `undef` | `undef` | `undef` |
+
+Classes are given by column name, by position, or as one class for every column:
+
+    my $d = read_table('cohort.csv', colClasses => { age => 'integer', bmi => 'numeric', seen => 'date' });
+    my $d = read_table('cohort.csv', colClasses => [ 'character', 'integer', undef, 'numeric' ]);
     my $d = read_table('counts.tsv', colClasses => 'integer');
-
-| class | stored as | accepts |
-| --- | --- | --- |
-| `numeric` (also `double`, `real`) | a floating-point number | a decimal number with an optional sign and exponent, or `Inf`, `Infinity` or `NaN` in any case, with blanks either side allowed |
-| `integer` | an integer | an optional sign and digits, a leading blank allowed and nothing after them, within perl's integer range |
-| `character` | the text | anything |
-| `undef`, or a column not named | the text, or the integer when the field is one as perl prints it | anything (the default) |
 
 - A hash names columns; one the file does not have is warned about, as R
   warns about it, and otherwise ignored. A list goes by position and is
@@ -7215,7 +7221,7 @@ a column `character` to keep it as text whatever it holds.
   by its number, so `004` becomes the row named `4`.
 - An empty field and an `na_strings` token are `undef` in any column. `NA` is
   missing only when `na_strings` names it.
-- A field that is not a number of the kind declared is an error naming the
+- A field that is not a number, or a date, of the kind declared is an error naming the
   column, the data row and the text, rather than a silent `0` or `undef`.
 - A `filter` still sees each field's text; the rows it keeps are converted.
 - Where it differs from R: an integer may be anything that fits perl's integer
@@ -7223,11 +7229,55 @@ a column `character` to keep it as text whatever it holds.
   number such as `0x1A` is refused, where R reads it; and an exponent must
   have digits, where R reads `1e` as `1`.
 
+**The default, in detail.** A field of a column with no class is read as its text,
+with one exception: a field that is an integer written the way perl prints one is
+stored as that integer. On a 64-bit perl a short number held as text costs about
+70 bytes, and held as a number about 24, so a column of ids or counts takes a
+third of the memory; a 300,000 x 6 CSV of counts read as a hoa went from 140 MB
+to 57 MB, and from 0.110 s to 0.061 s. Such a cell reads exactly as its text did:
+it prints as the bytes the file held, so `eq`, hash keys, regexes, `sort` and
+`write_table` see no difference. Only what looks at a scalar's type does: a JSON
+encoder writes `5` rather than `"5"`. Anything an integer would not print back as
+stays text: `007`, `+5`, `-0`, `5.0`, `1e3`, ` 5`, and a number too big for
+perl's integer.
+
 On a 300,000-row CSV with three of its five columns declared, the table took
 74 MB instead of 116 MB, and the read 0.095 s instead of 0.086 s. That was
 measured against every column held as text, which is what 0.3418 and earlier
 did with an undeclared column; an integer column now gets most of that saving
 without being declared, so declaring matters chiefly for decimals.
+
+### date columns (`colClasses`)
+An `.xlsx` stores a date as a number, the days since the start of 1900, and only
+the cell's format says that `46341` is to be shown as `11/15/26`. `read_table`
+does not read cell formats, so the number is what a column with no class holds,
+and `character` gives that number's text. Name the column a `date`:
+
+    my $d = read_table('requests.xlsx', colClasses => { 'Date Sent' => 'date', 'Date Decided' => 'date' });
+    # 'Date Sent' is '2026-11-15' where it was 46341
+
+A date is stored as ISO 8601 text, so `sort` puts a column of them in order. A
+time of day follows a `T`, to the millisecond, and is left out at midnight.
+
+- **In an `.xlsx`** every number in the column is taken as a date, whatever its
+  cell's format. A workbook that counts its days from 1904, as Excel for the Mac
+  once did, is read by its own setting. A cell that holds a date as text is read
+  as below.
+- **In a text file or an `.ods`** a date is the year, with four digits, then the
+  month and the day, separated by `-` or `/`: the two formats R's `as.Date`
+  tries. A time may follow after a `T` or a blank, as `13:30` or
+  `13:30:00.25`.
+- **Anything else is an error** that names the column, the row and the text.
+  `11/15/2026` is refused, as R refuses it, since which part is the month would
+  be a guess. So are a time zone, a number in a text file, a number below 1 in a
+  workbook that counts from 1900, which is a time with no date, and `60` there,
+  Excel's February 29th of 1900, a day there never was.
+- A `filter` runs first, so in an `.xlsx` it sees the number.
+
+The serial numbers agree with openpyxl's, through which pandas reads a workbook,
+except at `60`, which openpyxl makes the 28th. R's `read.table(colClasses =
+"Date")` drops a time of day, and whatever else follows the date, without a
+word. Tested in `t/read_table.date.R.openpyxl.t`.
 
 ### missing values (`na_strings` / `na_values` / `undef_val`)
 An empty field is always read as `undef`. Any *other* text that a file uses to
@@ -7462,7 +7512,8 @@ decode it, so a control character that `write_table` wrote reads back as
 itself; a formula's cached result is left as written.
 
 Limitations: dates and times are returned as their raw Excel serial numbers
-(cell number formats are not applied); a cell that has formatting but no value is a
+(cell number formats are not applied) unless the column is named a `date` (see
+[date columns](#date-columns-colclasses)); a cell that has formatting but no value is a
 blank, whether it is written `<c s="2"/>`, `<c s="2"></c>` or with an empty
 `<v></v>`, and blanks past a row's last value do not add columns (readxl and
 pandas leave them out too); and two things the format does not allow are
@@ -9236,7 +9287,7 @@ The colour is unconditional; it is not suppressed when standard output is a pipe
 
     write_table(\@data_aoh, 'table.tex');            # .tex name selects LaTeX
     write_table(\@data_aoh, $tmp_file, 'tex' => 1);  # force LaTeX for any name
-The file begins with a `%written by <script>` provenance comment: the path of the script that wrote the file, made absolute against the working directory (from `$FindBin::RealBin` and `$FindBin::RealScript` when `FindBin` is loaded; `<cwd>/-e` under `perl -e`). Up to 0.3507 it was the working directory joined to the script's base name, which named a file that did not exist when the script was run from another directory. The header row is bold and the table is ruled with `\hline`. As with every other format, `row_names` is **off** unless you ask for it, except for a HoH: pass `row_names => 1` to prepend a label column of 1-based indices. A HoH writes its outer keys as that column by default, and `row_names => 0` drops them. Cell text is LaTeX-escaped: `#`, `_`, `%`, and `&` are backslash-escaped, `<` and `>` become `\textless{}` and `\textgreater{}` (in LaTeX's default font encoding a bare `<` prints as `¡`; inside `$...$` the two macros still print, with a LaTeX warning), and a cell consisting solely of `\includesvg{...svg}` is passed through untouched. The other LaTeX specials — `\`, `$`, `{`, `}`, `^` and `~` — are left alone on purpose, so that a cell can hold LaTeX of its own: inline math such as `$p^2$`, or a macro such as `\textit{x}`. A cell that means one of them literally writes it escaped (`\$`, `\{`, `\textasciicircum{}`). A blank line inside a bold cell or a header becomes a single line break, because `\textbf` cannot hold a paragraph break. With `tex_bold_1st_col => 0`, a row whose first cell starts with `[` or `*` gets `{}` in front of it, because LaTeX would read either as an argument of the `\\` before it. A table with no columns at all is an error, since LaTeX rejects one, and it is refused before the file is opened. The `tex_*` options tune the output:
+The file begins with a `%written by <script>` provenance comment: the path of the script that wrote the file, made absolute against the working directory (from `$FindBin::RealBin` and `$FindBin::RealScript` when `FindBin` is loaded; `<cwd>/-e` under `perl -e`). Up to 0.3507 it was the working directory joined to the script's base name, which named a file that did not exist when the script was run from another directory. The header row is bold and the table is ruled with `\hline`. As with every other format, `row_names` is **off** unless you ask for it, except for a HoH: pass `row_names => 1` to prepend a label column of 1-based indices. A HoH writes its outer keys as that column by default, and `row_names => 0` drops them. Cell text is LaTeX-escaped: `#`, `_`, `%`, `&` and `$` are backslash-escaped, `<` and `>` become `\textless{}` and `\textgreater{}` (in LaTeX's default font encoding a bare `<` prints as `¡`; inside math the two macros still print, with a LaTeX warning), and a cell consisting solely of `\includesvg{...svg}` is passed through untouched. The other LaTeX specials — `\`, `{`, `}`, `^` and `~` — are left alone on purpose, so that a cell can hold LaTeX of its own: inline math such as `\(p^2\)`, or a macro such as `\textit{x}`. A cell that means one of them literally writes it escaped (`\{`, `\textasciicircum{}`). Up to 0.3509 `$` was left alone too, so a price such as `$5` stopped LaTeX; math now has to be written `\(...\)`, because `$p^2$` prints its dollar signs. A `$` that the cell already escapes, as `\$`, is not escaped again. A blank line inside a bold cell or a header becomes a single line break, because `\textbf` cannot hold a paragraph break. With `tex_bold_1st_col => 0`, a row whose first cell starts with `[` or `*` gets `{}` in front of it, because LaTeX would read either as an argument of the `\\` before it. A table with no columns at all is an error, since LaTeX rejects one, and it is refused before the file is opened. The `tex_*` options tune the output:
 
     write_table(\@rows, 'table.tex',
         'tex_col_align'    => 'l',                   # 'c' (default), 'l', or 'r'
@@ -9408,7 +9459,7 @@ fit in a ZIP archive without ZIP64.
 
 `tex` and `xlsx` are mutually exclusive. Note: dates/times are written as their
 raw values (no cell number formats), matching the round-trip behaviour of
-`read_table`.
+`read_table`; an ISO date that `colClasses => 'date'` gave is written as text.
 
 ### Options
 | option | default | applies to | meaning |
