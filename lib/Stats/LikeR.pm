@@ -116,6 +116,20 @@ my %HELP_ALIAS = (
 	_aoh2hoh_xs       => 'aoh2hoh',
 	_dropna_xs        => 'dropna',
 	_xtab             => 'cramers_v',
+	_num_pair         => 'cohen_d',
+	_hl_groups        => 'hosmer_lemeshow',
+	_split_by         => 'eta_squared',
+	_tukey_sums       => 'TukeyHSD',
+	_vif_terms        => 'vif',
+	_corr_det         => 'vif',
+	_h2aoh_rows       => 'h2aoh',
+	_concat_hoh       => 'concat',
+	_rename_rows      => 'rename_cols',
+	_n_row_keys       => 'ncol',
+	_ref_kinds        => 'nrow',
+	_interp_coords    => 'interpolate',
+	_qcut_label       => 'qcut',
+	_dropna_rows_xs   => 'dropna',
 	# The eight R distribution functions share one section, since what is
 	# worth saying about tails, log_p and accuracy is the same for all of
 	# them; pnorm and dnorm keep their own, older sections.
@@ -981,18 +995,16 @@ sub _rename_inplace { # VOID-context rename: mutate the source
 		$df->{$_} = $vals{$_} for keys %vals;
 		return;
 	}
-	my $one = sub {                                 # AoH / HoH row hashes
-		my ($row) = @_;
-		return unless ref $row eq 'HASH';
+	# AoH / HoH row hashes, in XS; what it hands back is the rows it leaves to
+	# perl: tied, restricted, or with a tied cell to move
+	for my $row (_rename_rows($df, $shape eq 'AoH' ? 1 : 2, $map)) {
 		my %vals;                                   # gather-then-set = swap-safe
 		for my $o (keys %$map) {
 			next unless exists $row->{$o};
 			$vals{ $map->{$o} } = delete $row->{$o};
 		}
 		$row->{$_} = $vals{$_} for keys %vals;
-	};
-	if ($shape eq 'AoH') { $one->($_) for @$df }        # no list copy: see colnames
-	else                 { $one->($_) for values %$df }
+	}
 	return;
 }
 
@@ -1254,45 +1266,22 @@ sub h2aoh {
 
 	my ($var_name, $value_name) = _kv_names('h2aoh', \%arg);
 
-	# A reference value means the caller has a nested frame in hand, not a flat
-	# hash, and one of the shape converters is the function they wanted.  Say
-	# which, rather than quietly stringifying the ref into a cell.
-	for my $k (sort keys %$h) {
-		next unless ref $h->{$k};
-		die "h2aoh: the value for key '$k' is a " . ref($h->{$k})
-		  . " reference; h2aoh takes a flat hash (hoa2aoh converts a "
-		  . "hash-of-arrays, hoh2hoa a hash-of-hashes)\n";
-	}
-
 	my $how = defined $arg{sort} ? lc $arg{sort} : 'key';
-	my @keys = keys %$h;
-	if ($how eq 'key') {
-		# numeric when every key is a number, else string -- the rule agg()
-		# already uses for its group keys
-		@keys = ( grep { !looks_like_number($_) } @keys )
-		      ? sort @keys
-		      : sort { $a <=> $b } @keys;
-	}
-	elsif ($how eq 'value') {
-		# biggest first for counts, which is what value_counts() output is for
-		# and what pandas' Series.value_counts() gives.  Non-numeric values have
-		# no such convention, so they go up in string order.  undef sorts last
-		# either way, and ties break on the key so the order is total.
-		my $numeric = !grep { !looks_like_number($_) }
-		              grep { defined } values %$h;
-		@keys = sort {
-			   ( defined $h->{$a} ? 0 : 1 ) <=> ( defined $h->{$b} ? 0 : 1 )
-			|| ( !defined $h->{$a} ? 0
-			   : $numeric          ? $h->{$b} <=> $h->{$a}
-			   :                     $h->{$a} cmp $h->{$b} )
-			|| $a cmp $b
-		} @keys;
-	}
-	elsif ($how ne 'none') {
-		_usage_error('h2aoh', "sort '$how' isn't allowed (key, value, none)");
-	}
-
-	return [ map { { $var_name => $_, $value_name => $h->{$_} } } @keys ];
+	# LikeR.xs's H2_NONE, H2_KEY and H2_VALUE.
+	#   key    numeric when every key is a number, else string -- the rule agg()
+	#          already uses for its group keys; two keys of one value ("1" and
+	#          "1.0") go in string order
+	#   value  biggest first for counts, which is what value_counts() output is
+	#          for and what pandas' Series.value_counts() gives.  Non-numeric
+	#          values have no such convention, so they go up in string order.
+	#          NaN sorts after the numbers and undef last either way, and ties
+	#          break on the key so the order is total.
+	my %code = ( none => 0, key => 1, value => 2 );
+	_usage_error('h2aoh', "sort '$how' isn't allowed (key, value, none)") unless exists $code{$how};
+	# A reference value means the caller has a nested frame in hand, not a flat
+	# hash, and one of the shape converters is the function they wanted.  The XS
+	# says which, rather than quietly stringifying the ref into a cell.
+	return _h2aoh_rows($h, $var_name, $value_name, $code{$how});
 }
 
 # The rows are read by the XSUB _df2h, which also makes every check on them;
@@ -2080,17 +2069,18 @@ sub col { Stats::LikeR::col::_new(@_) }
 	# as plain data, which filter() (XS) compiles and runs in C, so a whole
 	# frame can be tested without building a row hash or entering perl once per
 	# row.  The plan is [ KIND, OP, column, literal, swap ] for a comparison and
-	# [ KIND, left, right ] / [ KIND, operand ] for & | !.  KIND and OP are the
+	# [ KIND, left, right ] / [ KIND, operand ] for & | !.  A ->match is
+	# [ KIND, 1, column, qr// ] and a ->nomatch the same with 0.  KIND and OP are the
 	# small integers LikeR.xs knows (FLTP_*/FLTC_*); the operator ids below are
 	# positional, so the two tables must keep this order.
 	#
 	# A plan is only built for what C can reproduce exactly: the literal must be
 	# a defined non-reference (and, for a numeric test, numeric), which rules
 	# out overloaded objects and the warnings a non-numeric operand raises.
-	# Everything else -- ->match/->nomatch, an object operand, any expression
-	# with such a part in it -- carries no plan and takes the closure path, so
-	# the two paths never disagree about a row.
-	my $P_NUM = 0; my $P_STR = 1; my $P_AND = 2; my $P_OR = 3; my $P_NOT = 4;
+	# Everything else -- an object operand, a pattern that runs perl code, any
+	# expression with such a part in it -- carries no plan and takes the closure
+	# path, so the two paths never disagree about a row.
+	my $P_NUM = 0; my $P_STR = 1; my $P_AND = 2; my $P_OR = 3; my $P_NOT = 4; my $P_MATCH = 5;
 	my %NUM_ID = ('>' => 0, '<' => 1, '>=' => 2, '<=' => 3, '==' => 4, '!=' => 5);
 	my %STR_ID = ('gt' => 0, 'lt' => 1, 'ge' => 2, 'le' => 3, 'eq' => 4, 'ne' => 5);
 
@@ -2174,7 +2164,12 @@ sub col { Stats::LikeR::col::_new(@_) }
 			return 0 unless defined $c;
 			return ( ($c =~ $qr) ? 1 : 0 ) == $want ? 1 : 0;
 		};
-		return bless { code => $code, cols => [ $name ] }, __PACKAGE__;
+		# (?{ }), (??{ }) and (*{ }) see $_, @_ and the match's own variables, which
+		# only a match made by perl sets up, and \G reads pos() of the cell, which
+		# the closure's copy of it does not have
+		my ($text) = re::regexp_pattern($qr);
+		my $plan = $text =~ /\(\?\??\{|\(\*\{|\\G/ ? undef : [ $P_MATCH, $want, $name, $qr ];
+		return bless { code => $code, cols => [ $name ], ($plan ? (plan => $plan) : ()) }, __PACKAGE__;
 	}
 	sub match   { _match($_[0], $_[1], 1, 'match') }
 	sub nomatch { _match($_[0], $_[1], 0, 'nomatch') }
@@ -2279,30 +2274,11 @@ sub concat {
 		}
 		return \%out;
 	}
-	# HoH. A suffixed label must not be any frame's own row name: with every
-	# label claimed as it came, concat({ a => .. }, { a => .., 'a.1' => .. })
-	# gave the second frame's 'a' the name 'a.1' and pushed its real 'a.1'
-	# out to 'a.1.1'. Every frame's names are reserved first, so a real name
-	# keeps its row in the first frame that has it, and a suffix skips past
-	# them all.
-	my (%out, $collided, %real);
-	for my $f (@frames) { $real{$_} = 1 for keys %$f }
-	for my $f (@frames) {
-		for my $rk (sort keys %$f) {
-			die "concat: HoH row '$rk' is not a HASH ref\n"
-				unless ref $f->{$rk} eq 'HASH';
-			my $label = $rk;
-			my $j = 0;
-			while (exists $out{$label} || ($label ne $rk && $real{$label})) {
-				$collided = 1;
-				$label = $rk . '.' . (++$j);
-			}
-			$out{$label} = $f->{$rk};       # reuse the row ref
-		}
-	}
-	warn "concat: duplicate HoH row name(s) made unique with a .N suffix\n"
-		if $collided;
-	return \%out;
+	# HoH, in XS. A suffixed label must not be any frame's own row name: with
+	# every label claimed as it came, concat({ a => .. }, { a => .., 'a.1' => .. })
+	# gave the second frame's 'a' the name 'a.1' and pushed its real 'a.1' out
+	# to 'a.1.1'. So every frame's names are placed before any suffix is given.
+	return _concat_hoh(\@frames);
 }
 { no warnings 'once'; *rbind = \&concat; }  # true synonym
 #
@@ -2353,14 +2329,12 @@ sub dropna {
 	_usage_error('dropna', "'how' must be 'any' or 'all'")
 		unless $how eq 'any' or $how eq 'all';
 
+	$df = _untied($df);	# so that telling the shapes apart does not FETCH each value twice
 	my $r = ref $df;
 
 	#AoH
 	if ($r eq 'ARRAY') {
-		if ($have_rows) {						# literal index deletion
-			my %drop = map { $_ => 1 } @$sel;
-			return [ map { $df->[$_] } grep { !$drop{$_} } 0 .. $#$df ];
-		}
+		return _dropna_rows_xs($df, 1, $sel) if $have_rows;	# literal index deletion
 		my @cols = @$sel;
 		return [ @$df ] unless @cols;			# nothing to check -> keep all
 		return [] unless @$df;				# empty frame -> empty result
@@ -2385,27 +2359,22 @@ sub dropna {
 
 		#HoH
 		if ($saw_hash) {
-			if ($have_rows) {					# delete row keys
-				my %drop = map { $_ => 1 } @$sel;
-				return { map { $_ => $df->{$_} } grep { !$drop{$_} } keys %$df };
-			}
+			return _dropna_rows_xs($df, 2, $sel) if $have_rows;	# delete row keys
 			my @cols = @$sel;
 			return { %$df } unless @cols;
 			return _dropna_xs($df, 2, [ @cols ], $how eq 'all' ? 1 : 0);
 		}
 
 		#HoA (also the empty-hash fallthrough)
-		my $n = 0;
-		for my $v (values %$df) {
-			$n = @$v if ref $v eq 'ARRAY' and @$v > $n;
-		}
-		if ($have_rows) {						# delete indices
-			my %drop = map { $_ => 1 } @$sel;
-			my @keep = grep { !$drop{$_} } 0 .. $n - 1;
-			return { map { $_ => _dropna_col_copy($_, $df->{$_}, \@keep) } keys %$df };
-		}
+		return _dropna_rows_xs($df, 4, $sel) if $have_rows;	# delete indices
 		my @cols = @$sel;
-		return { map { $_ => _dropna_col_copy($_, $df->{$_}, undef, $n) } keys %$df } unless @cols;
+		unless (@cols) {						# nothing to check -> copy every column
+			my $n = 0;
+			for my $v (values %$df) {
+				$n = @$v if ref $v eq 'ARRAY' and @$v > $n;
+			}
+			return { map { $_ => _dropna_col_copy($_, $df->{$_}, $n) } keys %$df };
+		}
 		# empty frame -> empty result, as for an AoH above; up to 0.3430 {} died
 		# here with "column 'A' not found" although the README promises empty
 		return {} unless %$df;
@@ -2418,15 +2387,15 @@ sub dropna {
 	_usage_error('dropna', 'data frame must be an arrayref (AoH) or hashref (HoA/HoH)');
 }
 
-# One HoA column of dropna()'s result, the cells at @$keep.  An undef column is
-# all undef, as the XS reads it for cols => [...]; it is neither autovivified
-# in the caller's frame nor fatal.  Anything else that is not an array ref dies
-# naming the column, as the XS does.
+# One HoA column of dropna(cols => [])'s result, every cell copied.  An undef
+# column is $n cells of undef, as the XS reads it for cols => [...]; it is
+# neither autovivified in the caller's frame nor fatal.  Anything else that is
+# not an array ref dies naming the column, as the XS does.
 sub _dropna_col_copy {
-	my ($name, $col, $keep, $n) = @_; # $keep undef: every cell, an undef column $n of them
-	return [ (undef) x ($keep ? @$keep : $n) ] unless defined $col;
+	my ($name, $col, $n) = @_;
+	return [ (undef) x $n ] unless defined $col;
 	die "dropna: column '$name' is not an ARRAY reference\n" unless ref $col eq 'ARRAY';
-	return $keep ? [ @{$col}[@$keep] ] : [ @$col ];
+	return [ @$col ];
 }
 
 # drop_duplicates($df, subset => $col | \@cols, keep => 'first' | 'last' | 0)
@@ -2530,13 +2499,7 @@ sub drop_duplicates {
 # million-row HoH 17 times slower (0.12 s to 2.0 s, perl 5.44.0).
 sub _hash_frame_form {
 	my ($fn, $data) = @_;
-	my ($nh, $na) = (0, 0); # values that are HASH refs, and ARRAY refs
-	for (values %$data) {
-		my $t = reftype $_;
-		next unless defined $t;
-		if    ($t eq 'HASH')  { $nh++ }
-		elsif ($t eq 'ARRAY') { $na++ }
-	}
+	my ($nh, $na) = _ref_kinds($data); # values that are HASH refs, and ARRAY refs
 	my $n = keys %$data;
 	return 'HoH' if $nh == $n;
 	return 'HoA' if $na == $n;
@@ -2584,16 +2547,7 @@ sub ncol {
 		# required to have as many keys: [{a,b},{c,d}] was two columns and the
 		# sparse [{a},{a,b}] died. Not _aoh_key_union(), which colnames() uses:
 		# it skips a blessed row, and ncol() takes blessed rows (reftype).
-		if (defined $r0 && $r0 eq 'HASH') {
-			my %seen;
-			for my $i (0 .. $#$data) {
-				my $row = $data->[$i];
-				die "ncol: AoH row $i is not a hash ref\n"
-					unless defined(reftype $row) && reftype($row) eq 'HASH';
-				@seen{ keys %$row } = ();
-			}
-			return scalar keys %seen;
-		}
+		return _n_row_keys($data) if defined $r0 && $r0 eq 'HASH';
 
 		# AoA: columns = row length; every row an array ref of equal length
 		if (defined $r0 && $r0 eq 'ARRAY') {
@@ -2620,9 +2574,7 @@ sub ncol {
 
 	# HoH: columns = the union of the rows' keys, as for an AoH above. Every
 	# value is a hash ref, which _hash_frame_form() has checked.
-	my %seen;
-	@seen{ keys %$_ } = () for values %$data;
-	return scalar keys %seen;
+	return _n_row_keys($data);
 }
 
 sub nrow {
@@ -2696,55 +2648,22 @@ sub qcut {
 	_usage_error('qcut', 'nothing to return (set edges => 1 or codes => 1)')
 		unless $want_edges || $want_codes;
 
-	# does the column contain any NA?  undef and NaN both are, as NaN is to
-	# pandas: up to 0.3413 a NaN was binned as a number, and every edge it
-	# touched came back NaN (qcut([1, 2, 3, 4, NaN], 4) gave 1 2 3 NaN NaN).
-	# The test is written out in each loop: a closure call per element was 0.10
-	# s of the 0.173 s this took on 1e6 values (0.106 s inlined, fastest of 5
-	# fresh processes).
-	my $has_na = 0;
-	{
-		no warnings 'numeric';
-		for my $x (@$data) { if (!defined($x) || $x != $x) { $has_na = 1; last } }
-	}
-
-	my ($codes, $edges, @pos);
-	if ($want_codes && $has_na) {
-		# strip NA, remember positions, scatter codes back afterwards
-		my @vals;
-		no warnings 'numeric';
-		for my $i (0 .. $#$data) {
-			my $x = $data->[$i];
-			next if !defined($x) || $x != $x;
-			push @vals, $x + 0;
-			push @pos,  $i;
-		}
-		die "qcut: no non-missing values\n" unless @vals;
-		($codes, $edges) = _qcut_core(\@vals, $probs, $drop, 1);
-	} elsif ($has_na) {
-		# edges only: drop NA so cutpoints ignore them, positions don't matter
-		my @vals;
-		{
-			no warnings 'numeric';
-			@vals = grep { defined($_) && $_ == $_ } @$data;
-		}
-		die "qcut: no non-missing values\n" unless @vals;
-		($codes, $edges) = _qcut_core(\@vals, $probs, $drop, 0);
-	} else {
-		# no NA: hand the original arrayref straight to XS (no copy)
-		($codes, $edges) = _qcut_core($data, $probs, $drop, $want_codes);
-	}
+	# undef and NaN are both NA, as NaN is to pandas: up to 0.3413 a NaN was
+	# binned as a number, and every edge it touched came back NaN (qcut([1, 2,
+	# 3, 4, NaN], 4) gave 1 2 3 NaN NaN).  The XS leaves them out of the edges
+	# and gives each an undef code, and die at a word, which 0.3414 to 0.3509
+	# read as 0.
+	my ($codes, $edges) = _qcut_core($data, $probs, $drop, $want_codes);
 
 	# edges-only: return the flat list
 	return @$edges unless $want_codes;
 
-	# turn integer codes into requested labels, or keep the XS arrayref as-is
-	my $out;
+	# turn integer codes into requested labels, in place, or keep them as they are
 	if (defined $labels && ref $labels eq 'ARRAY') {
 		my $nbin = scalar(@$edges) - 1;
 		die "qcut: got $nbin bins but " . scalar(@$labels) . " labels\n"
 			unless @$labels == $nbin;
-		$out = [ map { $labels->[$_] } @$codes ];
+		_qcut_label($codes, $labels);
 	} elsif (defined $labels && $labels eq 'interval') {
 		# A probability vector that leaves out 0 (or 1) stretches the first (or
 		# last) bin over every value below (or above) its edge, so that bin's
@@ -2761,19 +2680,10 @@ sub qcut {
 			my $right = $b == $last ? ($hi_open ? 'Inf)'  : "$r]") : "$r]";
 			$iv[$b] = "$left, $right";
 		}
-		$out = [ map { $iv[$_] } @$codes ];
-	} else {
-		$out = $codes;			# reuse XS result; no copy
+		_qcut_label($codes, \@iv);
 	}
 
-	# scatter NA positions back in (codes path only)
-	if ($has_na) {
-		my @r = (undef) x scalar(@$data);
-		@r[@pos] = @$out;
-		$out = \@r;
-	}
-
-	return $want_edges ? ($out, $edges) : $out;
+	return $want_edges ? ($codes, $edges) : $codes;
 }
 
 # summary($data, %opts) -- R-style five-number-plus-mean summary.
@@ -4891,7 +4801,9 @@ sub read_table {
 #
 # The fitted objects here do not retain the model frame, so unlike R the
 # response values and per-level replication counts are recomputed from the
-# data.  Therefore the caller supplies the data frame and the response name:
+# data.  Therefore the caller supplies the data frame and the response name.
+# A row the fit left out, for a missing value in any variable of the model, is
+# left out here too: fitted_values has the names of the rows it used.
 #
 #   my $fit = aov({ weight => \@w, group => \@g }, 'weight ~ group');
 #   my $hsd = TukeyHSD($fit, data => $df, formula => 'weight ~ group');
@@ -4963,26 +4875,18 @@ sub TukeyHSD {
 	# long format: no stacked response column, no separate factor column.
 	if (   !defined($opt{response}) && !defined($opt{formula})
 		&& ref($data) eq 'HASH' && keys(%$data) >= 2
-		&& (!grep { ref($_) ne 'ARRAY' } values %$data)
-		&& (!grep { !grep { defined && looks_like_number($_) } @$_ } values %$data)) {
-		my $label = (defined $opt{which} && !ref $opt{which}) ? $opt{which} : 'group';
-		my (%sum, %cnt);
-		for my $lev (keys %$data) {
-			for my $yv (@{ $data->{$lev} }) {
-				next unless defined($yv) && looks_like_number($yv);
-				$sum{$lev} += $yv;
-				$cnt{$lev}++;
-			}
+		and my ($sum, $cnt) = _tukey_sums($data, undef, undef, undef)) {	# nothing, unless every value is an array
+		my @levels = sort keys %$data;                    # R orders levels alphabetically
+		if (keys %$cnt == @levels) {                      # every group holds a number
+			my $label = (defined $opt{which} && !ref $opt{which}) ? $opt{which} : 'group';
+			my @means = map { $sum->{$_} / $cnt->{$_} } @levels;
+			my @n     = map { $cnt->{$_} }              @levels;
+			return {
+				$label       => _tukey_compare(\@levels, \@means, \@n, $mse, $df, $conf, $ordered),
+				'conf_level' => $conf,
+				ordered      => $ordered,
+			};
 		}
-		my @levels = grep { $cnt{$_} } sort keys %$data;  # R orders levels alphabetically
-		die 'TukeyHSD: need at least 2 non-empty groups' unless @levels >= 2;
-		my @means = map { $sum{$_} / $cnt{$_} } @levels;
-		my @n     = map { $cnt{$_} }            @levels;
-		return {
-			$label       => _tukey_compare(\@levels, \@means, \@n, $mse, $df, $conf, $ordered),
-			'conf_level' => $conf,
-			ordered      => $ordered,
-		};
 	}
 
 	# --- LONG layout (R-style): a response column + one or more factor columns
@@ -5009,34 +4913,21 @@ sub TukeyHSD {
 	}
 	_usage_error('TukeyHSD', "'which' specified no factors") unless @factors;
 
-	my $y = _tukey_col($data, $resp);
-
 	my %out;
 	for my $f (@factors) {
-		my $g = _tukey_col($data, $f);
-		die "TukeyHSD: response '$resp' and factor '$f' differ in length"
-			unless scalar(@$y) == scalar(@$g);
-
-		my (%sum, %cnt);
-		for my $i (0 .. $#$g) {
-			my $gv = $g->[$i];
-			my $yv = $y->[$i];
-			next unless defined($gv) && defined($yv) && looks_like_number($yv);
-			$sum{$gv} += $yv;
-			$cnt{$gv}++;
-		}
+		my ($sum, $cnt) = _tukey_sums($data, $resp, $f, $fit->{fitted_values});
 
 		# canonical level order from xlevels, then any extra observed levels
 		my @levels = @{ $xl->{$f} };
 		my %seen = map { $_ => 1 } @levels;
-		push @levels, sort grep { !$seen{$_} } keys %cnt;
-		@levels = grep { $cnt{$_} } @levels;      # only levels that carry data
+		push @levels, sort grep { !$seen{$_} } keys %$cnt;
+		@levels = grep { $cnt->{$_} } @levels;    # only levels that carry data
 
 		die "TukeyHSD: factor '$f' needs at least 2 non-empty levels"
 			unless scalar(@levels) >= 2;
 
-		my @means = map { $sum{$_} / $cnt{$_} } @levels;
-		my @n     = map { $cnt{$_} }            @levels;
+		my @means = map { $sum->{$_} / $cnt->{$_} } @levels;
+		my @n     = map { $cnt->{$_} }              @levels;
 
 		$out{$f} = _tukey_compare(\@levels, \@means, \@n, $mse, $df, $conf, $ordered);
 	}
@@ -5566,40 +5457,20 @@ sub interpolate {
 		$x_col = $arg{x};
 		die "interpolate: x column '$x_col' not found\n" unless $uni{$x_col};
 	}
-	# validated coordinates of length $len; $xcolseq is the x column pulled in
-	# the same row order (only consulted when x is a column key).
+	# validated coordinates of length $len, or undef for 0 .. $len - 1; $xcolseq
+	# is the x column pulled in the same row order (only consulted when x is a
+	# column key).
 	my $mkcoords = sub {
 		my ($len, $xcolseq) = @_;
-		my @x;
-		if    ($x_is_col)            {
-			die "interpolate: x column '$x_col' length (${\ scalar @$xcolseq}) != column length ($len)\n"
-				unless scalar @$xcolseq == $len;
-			@x = @$xcolseq;
-		}
-		elsif (ref $arg{x} eq 'ARRAY') {
-			die "interpolate: 'x' arrayref length (${\ scalar @{$arg{x}}}) != column length ($len)\n"
-				unless scalar @{ $arg{x} } == $len;
-			@x = @{ $arg{x} };
-		} else                       { @x = (0 .. $len - 1); }
-		for my $v (@x) {
-			die "interpolate: 'x' coordinates must all be defined and numeric\n"
-				unless defined $v && looks_like_number($v);
-			# pandas raises NotImplementedError for a NaN in the index ("Interpolation
-			# with NaNs in the index has not been implemented"); a NaN here would
-			# slip past the increasing test below, since every comparison with it is false
-			die "interpolate: 'x' coordinates must not be NaN\n" if $v != $v;
-		}
-		if (defined $arg{x}) {
-			for my $i (1 .. $#x) {
-				die "interpolate: 'x' coordinates must be strictly increasing\n"
-					unless $x[$i] > $x[$i - 1];
-			}
-		}
+		return undef unless defined $arg{x};
+		my $x = $x_is_col ? $xcolseq : $arg{x};
+		die 'interpolate: ' . ($x_is_col ? "x column '$x_col'" : "'x' arrayref")
+		  . " length (${\ scalar @$x}) != column length ($len)\n" unless @$x == $len;
+		$x = _interp_coords($x);
 		# pandas' 'linear' ignores the index and spaces the rows equally (only
 		# 'index', 'values' and 'time' use it), as the docs say; the x given was
 		# still validated above
-		return [ 0 .. $#x ] if $method eq 'linear';
-		return \@x;
+		return $method eq 'linear' ? undef : $x;
 	};
 	# The numeric fill (every method, the dense solve, the preserve mask) is
 	# _interp_column_xs's.  A HoA's columns go to it whole; the rows of the
@@ -5611,12 +5482,13 @@ sub interpolate {
 		for my $c (keys %$df) {
 			$out{$c} = ref $df->{$c} eq 'ARRAY' ? (OLD_PERL ? _push_cells([], $df->{$c}) : [ @{ $df->{$c} } ]) : [];
 		}
+		my %coords; # column length => its coordinates, the same for every column of that length
 		for my $c (@targets) {
 			my $arr = $out{$c};
-			my $xcolseq = $x_is_col
-				? _push_cells([], ref $df->{$x_col} eq 'ARRAY' ? $df->{$x_col} : [])
-				: undef;
-			my $coords = $mkcoords->(scalar @$arr, $xcolseq);
+			my $len = @$arr;
+			$coords{$len} = $mkcoords->($len, $x_is_col && ref $df->{$x_col} eq 'ARRAY' ? $df->{$x_col} : [])
+				unless exists $coords{$len};
+			my $coords = $coords{$len};
 			_interp_column_xs($arr, $coords, $method, $order, $dir, $limit, $area);
 		}
 		return \%out;
@@ -5630,27 +5502,6 @@ sub interpolate {
 	my %shape_code = ( AoH => 1, HoH => 2, AoA => 3 );	# _impute_xs's `shape`
 	return _impute_xs($df, $shape_code{$shape}, [ @targets ], 2, undef, $limit,
 		$coords, $method, $order, $dir, $area);
-}
-
-# _tukey_col($data, $col) -- pull one column's cells, in row order, from any
-# of the three data-frame shapes (AoH arrayref, HoA/HoH hashref).
-sub _tukey_col {
-	my ($data, $col) = @_;
-	die 'TukeyHSD: data must be a reference (AoH / HoA / HoH)' unless ref $data;
-	my $r = ref $data;
-	if ($r eq 'ARRAY') {                              # AoH
-		return [ map { $_->{$col} } @$data ];
-	} elsif ($r eq 'HASH') {
-		my ($first) = values %$data;
-		if (ref($first) eq 'ARRAY') {                 # HoA
-			die "TukeyHSD: column '$col' not found in data"
-				unless exists $data->{$col};
-			return [ @{ $data->{$col} } ];
-		} else {                                      # HoH (row-name keyed)
-			return [ map { $data->{$_}{$col} } sort keys %$data ];
-		}
-	}
-	die 'TukeyHSD: unsupported data shape';
 }
 
 # table_one: a stratified descriptive "Table 1".  The perl checks the
@@ -5743,18 +5594,6 @@ sub table_one {
 # Effect sizes (Perl level; compose the XS primitives mean/var/aov).  All
 # validated numerically against R.  Each is in @EXPORT_OK.
 
-# _num_pair(\@x, \@y, $who) -> (\@xn, \@yn): defined, numeric values only.
-sub _num_pair {
-	my ($x, $y, $who) = @_;
-	_usage_error($who, 'first two arguments must be array references')
-		unless ref $x eq 'ARRAY' && ref $y eq 'ARRAY';
-	my @xn = grep { defined && looks_like_number($_) } @$x;
-	my @yn = grep { defined && looks_like_number($_) } @$y;
-	die "$who: each group needs at least two numeric observations\n"
-		if @xn < 2 || @yn < 2;
-	return (\@xn, \@yn);
-}
-
 # cohen_d(\@x, \@y, conf_level => 0.95, ci_method => 'nct')
 #
 # Cohen's d for two independent samples using the pooled standard deviation,
@@ -5786,10 +5625,7 @@ sub cohen_d {
 	my $method = defined $opt{ci_method} ? $opt{ci_method} : 'nct';
 	_usage_error('cohen_d', "ci_method must be 'nct' or 'normal'")
 		unless $method eq 'nct' || $method eq 'normal';
-	my ($xn, $yn) = _num_pair($x, $y, 'cohen_d');
-	my ($n1, $n2) = (scalar @$xn, scalar @$yn);
-	my ($m1, $m2) = (mean($xn), mean($yn));
-	my ($v1, $v2) = (var($xn),  var($yn));
+	my ($n1, $m1, $v1, $n2, $m2, $v2) = _num_pair($x, $y, 'cohen_d');
 	my $sp = sqrt((($n1 - 1) * $v1 + ($n2 - 1) * $v2) / ($n1 + $n2 - 2));
 	die "cohen_d: pooled standard deviation is zero\n" if $sp == 0;
 	my $d  = ($m1 - $m2) / $sp;
@@ -5832,32 +5668,14 @@ sub cohen_d {
 # balance table down over one constant covariate.
 sub smd {
 	my ($x, $y) = @_;
-	my ($xn, $yn) = _num_pair($x, $y, 'smd');
-	my $diff  = mean($xn) - mean($yn);
-	my $denom = sqrt((var($xn) + var($yn)) / 2);
+	my (undef, $m1, $v1, undef, $m2, $v2) = _num_pair($x, $y, 'smd');
+	my $diff  = $m1 - $m2;
+	my $denom = sqrt(($v1 + $v2) / 2);
 	if ($denom == 0) {
 		return 0 if $diff == 0;
 		return $diff > 0 ? 9**9**9 : -9**9**9;
 	}
 	return $diff / $denom;
-}
-
-# _xtab(\@a, \@b) -> (\@table, \@rowlevels, \@collevels): contingency table
-# from two parallel categorical vectors (rows = levels of a, cols = levels of b).
-sub _xtab {
-	my ($a, $b) = @_;
-	die "cramers_v: the two vectors must have the same length\n"
-		unless @$a == @$b;
-	my (%rseen, %cseen, %cell);
-	for my $i (0 .. $#$a) {
-		next unless defined $a->[$i] && defined $b->[$i];
-		my ($r, $c) = ("$a->[$i]", "$b->[$i]");
-		$rseen{$r}++; $cseen{$c}++; $cell{$r}{$c}++;
-	}
-	my @rl = sort keys %rseen;
-	my @cl = sort keys %cseen;
-	my @tab = map { my $r = $_; [ map { $cell{$r}{$_} // 0 } @cl ] } @rl;
-	return (\@tab, \@rl, \@cl);
 }
 
 # cramers_v(\@table)  or  cramers_v(\@x, \@y)
@@ -5871,7 +5689,7 @@ sub cramers_v {
 	if (ref $args[0] eq 'ARRAY' && ref $args[0][0] eq 'ARRAY') {
 		$tab = $args[0];
 	} elsif (ref $args[0] eq 'ARRAY' && ref $args[1] eq 'ARRAY') {
-		($tab) = _xtab($args[0], $args[1]);
+		$tab = _xtab($args[0], $args[1]);
 	} else {
 		_usage_error('cramers_v', 'expected a count table or two parallel vectors');
 	}
@@ -5941,23 +5759,14 @@ sub eta_squared {
 		my ($v, $g) = @args;
 		die "eta_squared: values and groups must have the same length\n"
 			unless @$v == @$g;
-		my %by;          # group label => its values; aov() drops an undef value itself
-		my $plain = 1;   # 0 = some value is undef or not a number
-		for my $i (0 .. $#$v) {
-			next unless defined $g->[$i];
-			my $x = $v->[$i];
-			$plain = 0 unless defined $x && looks_like_number($x);
-			push @{ $by{ $g->[$i] } }, $x;
-		}
 		# oneway_test(var_equal => 1) gives the table aov()'s stacked form does,
 		# from each group's sum and sum of squares rather than a design matrix:
 		# on 1e6 values in 5 groups, 0.10 s and 47 MB against 0.73 s and 326 MB.
 		# It refuses what aov() takes -- one group, a group of one value, and an
 		# undef or non-numeric value, which aov() drops -- so those go to aov().
-		my $small = grep { @$_ < 2 } values %by;   # groups of fewer than two values
-		$aov_res = $plain && keys %by >= 2 && !$small
-			? oneway_test(\%by, var_equal => 1)
-			: aov(\%by);
+		# _split_by() says which: $simple is true when oneway_test() takes %$by
+		my ($by, $simple) = _split_by($v, $g);
+		$aov_res = $simple ? oneway_test($by, var_equal => 1) : aov($by);
 	} else {
 		_usage_error('eta_squared', 'expected an aov() result or (\@values, \@groups)');
 	}
@@ -5998,49 +5807,6 @@ sub eta_squared {
 # rational approximation, good to about 1e-9, and cohen_d's normal interval
 # is now built from the XS qnorm() that every other confidence limit in the
 # distribution uses.
-
-# _quantile7(\@sorted_ascending, $p): R's default (type 7) sample quantile,
-# in R 4.6.1 quantile.default()'s own arithmetic -- the 1-based index, and
-# (1 - h) * x[lo] + h * x[hi] rather than x[lo] + h * (x[hi] - x[lo]) -- so that
-# a break hosmer_lemeshow() compares a prediction against is R's to the bit.
-sub _quantile7 {
-	my ($s, $p) = @_;
-	my $index = 1 + (@$s - 1) * $p;
-	my $lo = int $index;                      # floor: $index >= 1
-	my $qs = $s->[$lo - 1];
-	return $qs unless $index > $lo && $s->[$lo] != $qs;
-	my $h = $index - $lo;
-	return (1 - $h) * $qs + $h * $s->[$lo];
-}
-
-# _chol(\@A) -> \@L: the lower Cholesky factor of a symmetric positive definite
-# matrix given as an array of rows, or undef when it is not positive definite.
-sub _chol {
-	my ($A) = @_;
-	my $n = @$A;
-	my @L = map { [ (0) x $n ] } 1 .. $n;
-	for my $j (0 .. $n - 1) {
-		my $s = $A->[$j][$j];
-		$s -= $L[$j][$_] ** 2 for 0 .. $j - 1;
-		return undef unless $s > 0;
-		my $d = sqrt $s;
-		$L[$j][$j] = $d;
-		for my $i ($j + 1 .. $n - 1) {
-			my $t = $A->[$i][$j];
-			$t -= $L[$i][$_] * $L[$j][$_] for 0 .. $j - 1;
-			$L[$i][$j] = $t / $d;
-		}
-	}
-	return \@L;
-}
-
-# _chol_det(\@A): the determinant of a symmetric positive definite matrix.
-sub _chol_det {
-	my $L = _chol($_[0]) or return 0;
-	my $det = 1;
-	$det *= $L->[$_][$_] ** 2 for 0 .. $#$L;
-	return $det;
-}
 
 # vif($data, $formula_or_predictors [, type => 'terms' | 'predictor'])
 #
@@ -6123,41 +5889,12 @@ sub vif {
 	warn "vif: there are higher-order terms (interactions) in this model\n"
 		. "consider setting type = 'predictor'; see ?vif\n"
 		if grep { $ds->{order}[$_] > 1 } @terms;
-	my $q = @{ $ds->{names} };
-	my $x = $ds->{cross};
-	my @sd = map { sqrt $x->[$_ * $q + $_] } 0 .. $q - 1;
-	my @C;
-	for my $i (0 .. $q - 1) {
-		$C[$i][$_] = $x->[$i * $q + $_] / ($sd[$i] * $sd[$_]) for 0 .. $q - 1;
-	}
-	my $L = _chol(\@C) or die "vif: there are aliased coefficients in the model\n";
-	# Cinv = L'^-1 L^-1, from M = L^-1
-	my @M = map { [ (0) x $q ] } 1 .. $q;
-	for my $j (0 .. $q - 1) {
-		$M[$j][$j] = 1 / $L->[$j][$j];
-		for my $i ($j + 1 .. $q - 1) {
-			my $s = 0;
-			$s += $L->[$i][$_] * $M[$_][$j] for $j .. $i - 1;
-			$M[$i][$j] = -$s / $L->[$i][$i];
-		}
-	}
-	my @Cinv;
-	for my $i (0 .. $q - 1) {
-		for my $j ($i .. $q - 1) {
-			my $s = 0;
-			$s += $M[$_][$i] * $M[$_][$j] for $j .. $q - 1;
-			$Cinv[$i][$j] = $Cinv[$j][$i] = $s;
-		}
-	}
+	my @res = _vif_terms($ds->{cross}, $ds->{assign}, \@terms)	# (Df, GVIF) per term
+		or die "vif: there are aliased coefficients in the model\n";
 	my (%gvif, %df);
 	for my $t (@terms) {
-		my @S = grep { $ds->{assign}[$_] == $t + 1 } 0 .. $q - 1;
 		my $label = $ds->{term_labels}[$t];
-		$df{$label} = @S;
-		$gvif{$label} = @S == 1
-			? $Cinv[ $S[0] ][ $S[0] ]
-			: _chol_det([ map { my $i = $_; [ @{ $C[$i] }[@S] ] } @S ])
-			* _chol_det([ map { my $i = $_; [ @{ $Cinv[$i] }[@S] ] } @S ]);
+		($df{$label}, $gvif{$label}) = splice @res, 0, 2;
 	}
 	return \%gvif unless grep { $_ > 1 } values %df;
 	return { map { $_ => {
@@ -6165,28 +5902,6 @@ sub vif {
 		Df                => $df{$_},
 		'GVIF^(1/(2*Df))' => $gvif{$_} ** (1 / (2 * $df{$_})),
 	} } keys %gvif };
-}
-
-# _det_lu(\@A): the determinant of a square matrix, by Gaussian elimination with
-# partial pivoting as LAPACK's dgetrf does for R's det(); the empty matrix has
-# determinant 1.  _chol_det() would do for a positive definite matrix, but
-# _vif_predictor() also asks for submatrices that need not be.
-sub _det_lu {
-	my @a = map { [ @$_ ] } @{ $_[0] };
-	my $n = @a;
-	my $det = 1;
-	for my $k (0 .. $n - 1) {
-		my $p = $k;
-		for my $i ($k + 1 .. $n - 1) { $p = $i if abs $a[$i][$k] > abs $a[$p][$k] }
-		return 0 if $a[$p][$k] == 0;
-		if ($p != $k) { @a[$p, $k] = @a[$k, $p]; $det = -$det }
-		$det *= $a[$k][$k];
-		for my $i ($k + 1 .. $n - 1) {
-			my $f = $a[$i][$k] / $a[$k][$k];
-			$a[$i][$_] -= $f * $a[$k][$_] for $k + 1 .. $n - 1;
-		}
-	}
-	return $det;
 }
 
 # _formula_vars($text, $data): R's all.vars() of a formula's text, the names
@@ -6255,16 +5970,17 @@ sub _vif_predictor {
 	die "vif: type = 'predictor' needs a design with at least two columns besides the intercept; "
 	  . "car::vif() stops at \"supply both 'x' and 'y' or a matrix-like 'x'\"\n" if $q < 2;
 	my $x = $ds->{cross};
-	my @sd = map { sqrt $x->[$_ * $q + $_] } 0 .. $q - 1;
-	my @R;
-	for my $i (0 .. $q - 1) {
-		$R[$i][$_] = $x->[$i * $q + $_] / ($sd[$i] * $sd[$_]) for 0 .. $q - 1;
-	}
-	my $det_r = _det_lu(\@R);
+	my $det_r = _corr_det($x, $q, [ 0 .. $q - 1 ]);
 	my @label = @{ $ds->{term_labels} };
 	my @term_vars = map { [ _formula_vars($_, $data) ] } @label;
 	(my $rhs = $formula) =~ s/\A[^~]*~//;
 	my @predictors = _formula_vars($rhs, $data);
+	# a '.' is every column but the response's, as terms.formula() expands it
+	if ($rhs =~ /(?<![\w.])\.(?![\w.])/ && $formula =~ /\A([^~]+)~/) {
+		my %resp = map { $_ => 1 } _formula_vars($1, $data);
+		my %in   = map { $_ => 1 } map { @$_ } @term_vars;
+		@predictors = grep { !$resp{$_} || $in{$_} } @predictors;
+	}
 	my @all_cols = 0 .. $q - 1;
 	my (%row, $table);
 	for my $pred (@predictors) {
@@ -6283,8 +5999,7 @@ sub _vif_predictor {
 			my @out = grep { !$in{$_} } @all_cols;
 			# R[-columns, -columns] with no columns is empty, not everything
 			@out = () unless @columns;
-			$gvif = _det_lu([ map { my $i = $_; [ @{ $R[$i] }[@columns] ] } @columns ])
-			      * _det_lu([ map { my $i = $_; [ @{ $R[$i] }[@out] ] } @out ]);
+			$gvif = _corr_det($x, $q, \@columns) * _corr_det($x, $q, \@out);
 			$gvif = $det_r == 0 ? 9**9**9 / 9**9**9 : $gvif / $det_r;
 		} else {
 			@columns = @all_cols;
@@ -6346,57 +6061,7 @@ sub hosmer_lemeshow {
 	_usage_error('hosmer_lemeshow', 'g must be an integer of at least 3')
 		unless looks_like_number($g) && $g == int $g && $g >= 3;
 
-	my (@y, @p);
-	for my $i (0 .. $#$obs) {
-		next unless defined $obs->[$i] && defined $pred->[$i]
-			&& looks_like_number($obs->[$i]) && looks_like_number($pred->[$i]);
-		push @y, $obs->[$i] + 0;
-		push @p, $pred->[$i] + 0;
-	}
-	my $n = scalar @y;
-	die "hosmer_lemeshow: not enough complete observations for g=$g groups\n" if $n < $g;
-
-	my @sorted = sort { $a <=> $b } @p;
-	# seq(0, 1, 1/g) is (0:g) * (1/g) in R, not (0:g) / g; the two differ in
-	# the last bit for some k, and with it which side of a tie a break lands on.
-	my $step = 1 / $g;
-	my @br = sort { $a <=> $b }
-		( map( { _quantile7(\@sorted, $_ * $step) } 0 .. $g - 1 ), $sorted[-1] );
-	my @qq = ($br[0]);
-	for my $b (@br[1 .. $#br]) { push @qq, $b if $b != $qq[-1] }
-	die "hosmer_lemeshow: every prediction is $qq[0], so there is only one group\n"
-		if @qq < 2;
-
-	my $nbin = $#qq;
-	my (@O1, @O0, @E1, @E0, @ng);
-	$O1[$_] = $O0[$_] = $E1[$_] = $E0[$_] = $ng[$_] = 0 for 0 .. $nbin - 1;
-	for my $i (0 .. $n - 1) {
-		# cut(..., include.lowest = TRUE): bin 0 is [qq0, qq1], bin k is
-		# (qq_k, qq_k+1].  A binary search for the first break >= the
-		# prediction, as R's .bincode() does.
-		my ($lo, $hi) = (0, $nbin);
-		while ($hi - $lo > 1) {
-			my $mid = ($lo + $hi) >> 1;
-			if ($p[$i] > $qq[$mid]) { $lo = $mid } else { $hi = $mid }
-		}
-		$O1[$lo] += $y[$i];
-		$O0[$lo] += 1 - $y[$i];
-		$E1[$lo] += $p[$i];
-		$E0[$lo] += 1 - $p[$i];
-		$ng[$lo]++;
-	}
-
-	my ($chi, $used) = (0, 0);
-	my @groups;
-	for my $j (0 .. $nbin - 1) {
-		next unless $ng[$j];
-		$used++;
-		for my $oe ([ $O1[$j], $E1[$j] ], [ $O0[$j], $E0[$j] ]) {
-			my ($o, $e) = @$oe;
-			$chi += $e ? ($o - $e) ** 2 / $e : $o ? 9**9**9 : 0;
-		}
-		push @groups, { n => $ng[$j], observed => $O1[$j], expected => $E1[$j] };
-	}
+	my ($chi, $used, $table) = _hl_groups($obs, $pred, $g);
 	die "hosmer_lemeshow: the predictions allow only one group\n" if $used < 2;
 	warn "hosmer_lemeshow: the data allowed $used of the $g groups requested\n"
 		if $used < $g;
@@ -6408,7 +6073,7 @@ sub hosmer_lemeshow {
 		# df 0, where R's 1 - pchisq(chisq, 0) is 0 for any chisq > 0
 		'p_value'   => pchisq($chi, $df, lower => 0),
 		groups    => $used,
-		table     => \@groups,
+		table     => $table,
 	};
 }
 
@@ -12052,7 +11717,7 @@ Combine with C<&> C<|> C<!> only. C<&&>, C<||>, C<and> and C<or> ask whether the
 
 B<< Every column a C<col()> predicate names must be in the frame. >> C<filter> checks them before it tests a row, and dies with C<filter: column 'agee' not found in data> when one is not, as R's C<< subset(df, agee E<gt> 18) >> does. Until 0.3217 a misspelt column read as C<undef> in every row, so C<< col('agee') E<gt> 18 >> kept nothing and C<< !(col('agee') E<gt> 18) >> kept everything, without a word. A HoA has a column when it has the key, even with no rows; an AoH or HoH has it when any row has it, so a column that only some rows carry is fine. An AoH or HoH with no rows names no columns and is not checked. A code reference names no columns either, so C<< sub { $_-E<gt>{agee} E<gt> 18 } >> cannot be checked and still reads C<undef>.
 
-A C<col()> expression is also the quick way to say it: C<filter> compiles the whole expression once and tests every row in C, without building a row hash or calling into Perl at all, which on a large frame is several times faster than the equivalent C<sub>. What C<col()> cannot express — a C<< -E<gt>match >> regex, an operand that is an object — is evaluated the same way a C<sub> is, one call per row. A I<cell> that is an object with overloaded operators (a C<Math::BigInt>, say) is compared by its own class, exactly as a C<sub> would compare it: C<filter> hands that row to the same per-row call, and every other row stays in C. Until 0.3217 the C test took such a cell for a non-number, so C<< col('x') E<gt> 2 >> dropped a C<Math::BigInt> 5.
+A C<col()> expression is also the quick way to say it: C<filter> compiles the whole expression once and tests every row in C, without building a row hash or calling into Perl at all, which on a large frame is several times faster than the equivalent C<sub>. That includes C<< -E<gt>match >> and C<< -E<gt>nomatch >>, which up to 0.3509 were called once per row. What C cannot do — an operand that is an object, a pattern that runs Perl code (C<(?{ })>, C<(??{ })>) or uses C<\G> — is evaluated the same way a C<sub> is, one call per row. A I<cell> that is an object with overloaded operators (a C<Math::BigInt>, say) is compared by its own class, exactly as a C<sub> would compare it: C<filter> hands that row to the same per-row call, and every other row stays in C. Until 0.3217 the C test took such a cell for a non-number, so C<< col('x') E<gt> 2 >> dropped a C<Math::BigInt> 5.
 
  > Note: C<< col('age') E<gt> 32 >> works because C<col('age')> is an object whose C<< E<gt> >> is overloaded. A B<bare string> cannot do this — C<< 'age' E<gt> 32 >> is computed by Perl to a plain boolean (the string numifies to 0) before C<filter> is ever called, so the column name is lost. Always wrap the column in C<col(...)>.
 
@@ -13234,11 +12899,11 @@ by default rather than left to chance.
 <tbody>
 <tr>
   <td><code>key</code></td>
-  <td>By key. Numerically when every key looks like a number, alphabetically otherwise — the rule [<code>agg</code>](#agg) uses for its group keys. This is the default.</td>
+  <td>By key. Numerically when every key looks like a number, alphabetically otherwise — the rule [<code>agg</code>](#agg) uses for its group keys. Two keys of one value, such as <code>1</code> and <code>1.0</code>, go alphabetically. This is the default.</td>
 </tr>
 <tr>
   <td><code>value</code></td>
-  <td>By value: largest first when every defined value is a number, which is the order <code>value_counts</code> output usually wants; alphabetically ascending when they are not. <code>undef</code> values sort last, and ties break on the key.</td>
+  <td>By value: largest first when every defined value is a number, which is the order <code>value_counts</code> output usually wants; alphabetically ascending when they are not. <code>NaN</code> sorts after the numbers and <code>undef</code> last, and ties break on the key.</td>
 </tr>
 <tr>
   <td><code>none</code></td>
@@ -13521,6 +13186,9 @@ a cell whose observed and expected counts are both 0, as in an empty bin, adds
 0 to the statistic where R adds 0/0 and returns C<NaN>; and the last break is
 the largest prediction, where R's C<seq(0, 1, 1/g)> falls short of 1 at some
 C<g> (49 is the first) and leaves the largest prediction out of every bin.
+
+A pair with an C<undef> or non-numeric cell is left out. A C<NaN> prediction is an
+error, as it is to R's C<quantile()>.
 
  # $fit is a binomial glm(); align observed outcomes with fitted_values
  my @obs  = map { $data{$_}{outcome} } @ids;
@@ -16440,8 +16108,8 @@ value is always included.
 =item * C<$data> — an array reference of numbers, in any order. C<qcut> sorts an
 internal copy, so your array is left untouched and codes come back in the
 order the values were given. Every defined value must be numeric: a
-non-numeric string such as C<'N/A'> is a fatal C<isn't numeric> error rather
-than a silent zero, so clean or C<undef> such cells first (see
+non-numeric string such as C<'N/A'> is a fatal C<isn't numeric> error naming its index,
+not a silent zero, so clean or C<undef> such cells first (see
 L<C<dropna>|/"dropna">, L<C<fillna>|/"fillna">). At least two I<distinct> values
 are needed to form a bin.
 

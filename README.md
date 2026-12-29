@@ -3544,7 +3544,7 @@ Combine with `&` `|` `!` only. `&&`, `||`, `and` and `or` ask whether their left
 
 **Every column a `col()` predicate names must be in the frame.** `filter` checks them before it tests a row, and dies with `filter: column 'agee' not found in data` when one is not, as R's `subset(df, agee > 18)` does. Until 0.3217 a misspelt column read as `undef` in every row, so `col('agee') > 18` kept nothing and `!(col('agee') > 18)` kept everything, without a word. A HoA has a column when it has the key, even with no rows; an AoH or HoH has it when any row has it, so a column that only some rows carry is fine. An AoH or HoH with no rows names no columns and is not checked. A code reference names no columns either, so `sub { $_->{agee} > 18 }` cannot be checked and still reads `undef`.
 
-A `col()` expression is also the quick way to say it: `filter` compiles the whole expression once and tests every row in C, without building a row hash or calling into Perl at all, which on a large frame is several times faster than the equivalent `sub`. What `col()` cannot express — a `->match` regex, an operand that is an object — is evaluated the same way a `sub` is, one call per row. A *cell* that is an object with overloaded operators (a `Math::BigInt`, say) is compared by its own class, exactly as a `sub` would compare it: `filter` hands that row to the same per-row call, and every other row stays in C. Until 0.3217 the C test took such a cell for a non-number, so `col('x') > 2` dropped a `Math::BigInt` 5.
+A `col()` expression is also the quick way to say it: `filter` compiles the whole expression once and tests every row in C, without building a row hash or calling into Perl at all, which on a large frame is several times faster than the equivalent `sub`. That includes `->match` and `->nomatch`, which up to 0.3509 were called once per row. What C cannot do — an operand that is an object, a pattern that runs Perl code (`(?{ })`, `(??{ })`) or uses `\G` — is evaluated the same way a `sub` is, one call per row. A *cell* that is an object with overloaded operators (a `Math::BigInt`, say) is compared by its own class, exactly as a `sub` would compare it: `filter` hands that row to the same per-row call, and every other row stays in C. Until 0.3217 the C test took such a cell for a non-number, so `col('x') > 2` dropped a `Math::BigInt` 5.
 
 > Note: `col('age') > 32` works because `col('age')` is an object whose `>` is overloaded. A **bare string** cannot do this — `'age' > 32` is computed by Perl to a plain boolean (the string numifies to 0) before `filter` is ever called, so the column name is lost. Always wrap the column in `col(...)`.
 
@@ -4284,8 +4284,8 @@ by default rather than left to chance.
 
 | `sort` | Order |
 | --- | --- |
-| `key` | By key. Numerically when every key looks like a number, alphabetically otherwise — the rule [`agg`](#agg) uses for its group keys. This is the default. |
-| `value` | By value: largest first when every defined value is a number, which is the order `value_counts` output usually wants; alphabetically ascending when they are not. `undef` values sort last, and ties break on the key. |
+| `key` | By key. Numerically when every key looks like a number, alphabetically otherwise — the rule [`agg`](#agg) uses for its group keys. Two keys of one value, such as `1` and `1.0`, go alphabetically. This is the default. |
+| `value` | By value: largest first when every defined value is a number, which is the order `value_counts` output usually wants; alphabetically ascending when they are not. `NaN` sorts after the numbers and `undef` last, and ties break on the key. |
 | `none` | Whatever order the hash iterates in. Cheapest, and the right choice when you are about to sort the result yourself with [`csort`](#csort). |
 
 ### Returns
@@ -4503,6 +4503,9 @@ a cell whose observed and expected counts are both 0, as in an empty bin, adds
 0 to the statistic where R adds 0/0 and returns `NaN`; and the last break is
 the largest prediction, where R's `seq(0, 1, 1/g)` falls short of 1 at some
 `g` (49 is the first) and leaves the largest prediction out of every bin.
+
+A pair with an `undef` or non-numeric cell is left out. A `NaN` prediction is an
+error, as it is to R's `quantile()`.
 
     # $fit is a binomial glm(); align observed outcomes with fitted_values
     my @obs  = map { $data{$_}{outcome} } @ids;
@@ -6482,8 +6485,8 @@ value is always included.
   - `$data` — an array reference of numbers, in any order. `qcut` sorts an
     internal copy, so your array is left untouched and codes come back in the
     order the values were given. Every defined value must be numeric: a
-    non-numeric string such as `'N/A'` is a fatal `isn't numeric` error rather
-    than a silent zero, so clean or `undef` such cells first (see
+    non-numeric string such as `'N/A'` is a fatal `isn't numeric` error naming its index,
+    not a silent zero, so clean or `undef` such cells first (see
     [`dropna`](#dropna), [`fillna`](#fillna)). At least two *distinct* values
     are needed to form a bin.
   - `$q` — either a positive integer (the number of equal-frequency bins) or an
