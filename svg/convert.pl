@@ -4,7 +4,7 @@ use 5.044;
 no source::encoding;
 use warnings FATAL => 'all';
 use autodie ':default';
-use Cn::Util;
+use Cn::Util 'dir';
 use SimpleFlow 'parallel';
 
 my @tasks;

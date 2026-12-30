@@ -8,7 +8,7 @@ use Markdown::To::POD 'markdown_to_pod';
 use Test::More;
 use Test::Pod;
 use Test::CPAN::Changes;
-use Cn::Util;
+use Cn::Util qw(dir file2string);
 
 foreach my $svg (dir(regex => '^cpantesters\..+svg$')) {
 	unlink $svg or die "Can't unlink \"$svg\": $!";
